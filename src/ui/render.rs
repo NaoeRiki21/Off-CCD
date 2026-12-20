@@ -442,6 +442,7 @@ pub struct Renderer {
     cached_dark: bool,
     cached_dpi: f32,
     cached_lang: Lang,
+    cached_size: D2D_SIZE_U,
     text_buf: Vec<u16>,
 }
 
@@ -465,6 +466,10 @@ impl Renderer {
             cached_dark: initial_dark,
             cached_dpi: initial_dpi.max(96) as f32,
             cached_lang: initial_lang,
+            cached_size: D2D_SIZE_U {
+                width: 0,
+                height: 0,
+            },
             text_buf: Vec::with_capacity(128),
         })
     }
@@ -495,12 +500,13 @@ impl Renderer {
                 usage: D2D1_RENDER_TARGET_USAGE_NONE,
                 minLevel: D2D1_FEATURE_LEVEL_DEFAULT,
             };
+            let pixel_size = D2D_SIZE_U {
+                width: state.client_w_px.max(1),
+                height: state.client_h_px.max(1),
+            };
             let hwnd_props = D2D1_HWND_RENDER_TARGET_PROPERTIES {
                 hwnd,
-                pixelSize: D2D_SIZE_U {
-                    width: state.client_w_px.max(1),
-                    height: state.client_h_px.max(1),
-                },
+                pixelSize: pixel_size,
                 presentOptions: D2D1_PRESENT_OPTIONS_NONE,
             };
             let rt = unsafe {
@@ -516,6 +522,7 @@ impl Renderer {
             self.target = Some(rt);
             self.cached_dark = state.is_dark;
             self.cached_dpi = dpi_f;
+            self.cached_size = pixel_size;
             return Ok(());
         }
 
@@ -524,8 +531,11 @@ impl Renderer {
                 width: state.client_w_px.max(1),
                 height: state.client_h_px.max(1),
             };
-            unsafe {
-                let _ = rt.Resize(&size);
+            if self.cached_size.width != size.width || self.cached_size.height != size.height {
+                unsafe {
+                    let _ = rt.Resize(&size);
+                }
+                self.cached_size = size;
             }
             if (self.cached_dpi - dpi_f).abs() > 0.01 {
                 unsafe { rt.SetDpi(dpi_f, dpi_f) };
@@ -923,24 +933,44 @@ fn draw_search_icon(
     draw_line(rt, cx + 2.0, cy + 2.0, cx + 5.2, cy + 5.2, brush, 1.4);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwitchState {
+    Normal,
+    /// Custom mask currently overrides the switch, yet clicking clears `custom_mask` and toggles it.
+    Overridden,
+    /// Strictly non-interactive (single-CCD `ccd1`, or non-`only_core0` switches while `only_core0` is on).
+    Disabled,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn draw_switch(
     rt: &ID2D1HwndRenderTarget,
     row_rect: RectF,
     label: &str,
     on: bool,
-    disabled: bool,
+    switch_state: SwitchState,
     hovered: bool,
     brushes: &CachedBrushes,
     formats: &CachedTextFormats,
     buf: &mut Vec<u16>,
     draw_str: &impl Fn(&str, &IDWriteTextFormat, RectF, &ID2D1SolidColorBrush, &mut Vec<u16>),
 ) {
-    let text_brush = if disabled {
-        &brushes.fg_faint
-    } else if hovered {
-        &brushes.fg
-    } else {
-        &brushes.fg_soft
+    let text_brush = match switch_state {
+        SwitchState::Disabled => &brushes.fg_faint,
+        SwitchState::Overridden => {
+            if hovered {
+                &brushes.fg_soft
+            } else {
+                &brushes.fg_muted
+            }
+        }
+        SwitchState::Normal => {
+            if hovered {
+                &brushes.fg
+            } else {
+                &brushes.fg_soft
+            }
+        }
     };
     let track_r = RectF::from_xywh(
         row_rect.right - 34.0,
@@ -951,14 +981,28 @@ fn draw_switch(
     let label_r = RectF::new(row_rect.left, row_rect.top, track_r.left - 8.0, row_rect.bottom);
     draw_str(label, &formats.body, label_r, text_brush, buf);
 
-    let track_brush = if disabled && !on {
-        &brushes.core_off
-    } else if on && !disabled {
-        &brushes.toggle_on
-    } else if on && disabled {
-        &brushes.surface_active
-    } else {
-        &brushes.toggle_off
+    let track_brush = match switch_state {
+        SwitchState::Disabled => {
+            if on {
+                &brushes.surface_active
+            } else {
+                &brushes.core_off
+            }
+        }
+        SwitchState::Overridden => {
+            if on {
+                &brushes.surface_active
+            } else {
+                &brushes.toggle_off
+            }
+        }
+        SwitchState::Normal => {
+            if on {
+                &brushes.toggle_on
+            } else {
+                &brushes.toggle_off
+            }
+        }
     };
     unsafe {
         rt.FillRoundedRectangle(&rounded(track_r, 9.5), track_brush);
@@ -969,10 +1013,10 @@ fn draw_switch(
         track_r.left + 9.5
     };
     let knob_cy = track_r.top + 9.5;
-    let knob_brush = if disabled {
-        &brushes.fg_muted
-    } else {
-        &brushes.knob
+    let knob_brush = match switch_state {
+        SwitchState::Disabled => &brushes.fg_muted,
+        SwitchState::Overridden => &brushes.fg_soft,
+        SwitchState::Normal => &brushes.knob,
     };
     unsafe {
         rt.FillEllipse(&ellipse(knob_cx, knob_cy, 6.5, 6.5), knob_brush);
@@ -1070,22 +1114,32 @@ fn draw_edit_view(
     let has_ccd1 = state.topology.ccds.len() > 1;
     let custom = f.custom_mask.is_some();
 
+    let switch_state = |hard_disabled: bool| {
+        if hard_disabled {
+            SwitchState::Disabled
+        } else if custom {
+            SwitchState::Overridden
+        } else {
+            SwitchState::Normal
+        }
+    };
+
     let switches = [
-        (0, 0, s.ccd0, f.ccd0, f.only_core0 || custom, HitAction::ToggleCcd0),
+        (0, 0, s.ccd0, f.ccd0, switch_state(f.only_core0), HitAction::ToggleCcd0),
         (
             1,
             0,
             s.ccd1,
             f.ccd1,
-            !has_ccd1 || f.only_core0 || custom,
+            switch_state(!has_ccd1 || f.only_core0),
             HitAction::ToggleCcd1,
         ),
-        (0, 1, s.core0, f.core0, f.only_core0 || custom, HitAction::ToggleCore0),
-        (1, 1, s.smt, f.smt, f.only_core0 || custom, HitAction::ToggleSmt),
-        (0, 2, s.only_core0, f.only_core0, custom, HitAction::ToggleOnlyCore0),
+        (0, 1, s.core0, f.core0, switch_state(f.only_core0), HitAction::ToggleCore0),
+        (1, 1, s.smt, f.smt, switch_state(f.only_core0), HitAction::ToggleSmt),
+        (0, 2, s.only_core0, f.only_core0, switch_state(false), HitAction::ToggleOnlyCore0),
     ];
 
-    for (col, row, label, on, disabled, action) in switches {
+    for (col, row, label, on, sw_state, action) in switches {
         let rr = RectF::from_xywh(
             BODY_PAD_X + col as f32 * (col_w + col_gap),
             sw_y0 + row as f32 * row_pitch,
@@ -1097,14 +1151,16 @@ fn draw_edit_view(
             rr,
             label,
             on,
-            disabled,
-            state.hover_action == Some(action),
+            sw_state,
+            sw_state != SwitchState::Disabled && state.hover_action == Some(action),
             brushes,
             formats,
             buf,
             &draw_str,
         );
-        hit_zones.push(HitZone { rect: rr, action });
+        if sw_state != SwitchState::Disabled {
+            hit_zones.push(HitZone { rect: rr, action });
+        }
     }
 
     // Divider
@@ -1367,7 +1423,7 @@ fn draw_rules_view(
 
     let has_selection = state
         .selected_rule
-        .is_some_and(|sel| state.config.rules.iter().any(|r| r.name.eq_ignore_ascii_case(sel)));
+        .is_some_and(|sel| filtered.iter().any(|(_, r)| r.name.eq_ignore_ascii_case(sel)));
     let gap = 8.0;
     let total = CONTENT_WIDTH_DIP - gap * 2.0;
     let w_new = total / 3.25;

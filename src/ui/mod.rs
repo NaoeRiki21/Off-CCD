@@ -23,19 +23,19 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
-    GetMessageW, GetSystemMetrics, GetWindowLongPtrW, IsIconic,
-    IsWindowVisible, KillTimer, LoadCursorW, LoadIconW, LoadImageW, PostQuitMessage,
-    RegisterClassExW, RegisterWindowMessageW, SetCursor, SetForegroundWindow, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, GWLP_USERDATA, HICON, IDC_ARROW, IDC_HAND,
-    IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MSG, SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNORMAL,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_COMMAND,
-    WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDBLCLK,
-    WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE,
-    WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW,
-    WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX, WS_OVERLAPPED, WS_SYSMENU,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
+    GetSystemMetrics, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, KillTimer,
+    LoadCursorW, LoadIconW, LoadImageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
+    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
+    GWLP_USERDATA, HICON, IDC_ARROW, IDC_HAND, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MSG,
+    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
+    SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
+    WS_OVERLAPPED, WS_SYSMENU,
 };
 
 use crate::autostart;
@@ -52,8 +52,8 @@ use crate::tray::{TrayCommand, TrayIcon, WM_APP_TRAY};
 use self::render::{RenderState, Renderer};
 use self::theme::{apply_dwm, resolve_dark, Palette};
 use self::widgets::{
-    confirm_reset_all, create_ui_font, dip_to_px, filter_process_candidates, hit_test,
-    prompt_rename_preset, px_to_dip, screen_pt_from_client, scroll_offset_clamp,
+    confirm_reset_all, create_ui_font, dip_to_px, filter_process_candidates, filter_rules,
+    hit_test, prompt_rename_preset, px_to_dip, screen_pt_from_client, scroll_offset_clamp,
     show_info_warning, show_preset_menu, show_priority_menu, show_process_dropdown,
     show_settings_menu, target_combo_rect, to_wide_null, EditControls, HitAction, HitZone,
     PresetAction, SettingsAction, ViewKind, CLIENT_HEIGHT_DIP, CLIENT_WIDTH_DIP, ID_EDIT_MASK,
@@ -155,19 +155,17 @@ impl AppContext {
     }
 
     fn rebuild_fonts(&mut self) {
-        self.ui_font = create_ui_font(self.dpi, false, 12.5);
-        self.mono_font = create_ui_font(self.dpi, true, 12.0);
-        let ui_h = self
-            .ui_font
-            .as_ref()
-            .map(OwnedFont::raw)
-            .unwrap_or_default();
-        let mono_h = self
-            .mono_font
-            .as_ref()
-            .map(OwnedFont::raw)
-            .unwrap_or_default();
+        let new_ui = create_ui_font(self.dpi, false, 12.5);
+        let new_mono = create_ui_font(self.dpi, true, 12.0);
+        let ui_h = new_ui.as_ref().map(OwnedFont::raw).unwrap_or_default();
+        let mono_h = new_mono.as_ref().map(OwnedFont::raw).unwrap_or_default();
         self.edits.apply_fonts(ui_h, mono_h);
+        if new_ui.is_some() {
+            self.ui_font = new_ui;
+        }
+        if new_mono.is_some() {
+            self.mono_font = new_mono;
+        }
     }
 
     fn sync_edits_from_state(&mut self) {
@@ -267,6 +265,7 @@ impl AppContext {
         }
         self.view = next;
         self.hover_idx = None;
+        self.last_click = None;
         self.hit_zones.clear();
         if next == ViewKind::Matrix {
             self.matrix_draft_mask = self.topology.calculate_mask(&self.draft_flags);
@@ -309,13 +308,18 @@ impl AppContext {
         };
 
         self.prev_valid_mask = valid;
+        let normalized = self.format_mask(valid);
+        if valid == current_mask {
+            self.edits.set_text(ID_EDIT_MASK, &normalized);
+            return true;
+        }
+
         if self.view == ViewKind::Matrix {
             self.matrix_draft_mask = valid;
         } else {
             self.draft_flags.custom_mask = Some(valid);
             self.draft_flags.only_core0 = false;
         }
-        let normalized = self.format_mask(valid);
         self.edits.set_text(ID_EDIT_MASK, &normalized);
         self.invalidate();
         true
@@ -1103,17 +1107,25 @@ unsafe extern "system" fn main_wndproc(
                         DeferredUiAction::None
                     }
                     HitAction::RuleDelete => {
+                        ctx.last_click = None;
                         if let Some(sel) = ctx.selected_rule.clone() {
-                            let mut next = ctx.config.clone();
-                            if next.delete_rule(&sel) {
-                                let msg = format!(
-                                    "{} {sel}",
-                                    strings(next.global.language).deleted_toast
-                                );
-                                if ctx.try_commit_config(next, Some(msg)) {
-                                    ctx.selected_rule =
-                                        ctx.config.rules.first().map(|r| r.name.clone());
-                                    ctx.invalidate();
+                            let visible = filter_rules(&ctx.config.rules, &ctx.search_query)
+                                .iter()
+                                .any(|(_, r)| r.name.eq_ignore_ascii_case(&sel));
+                            if visible {
+                                let mut next = ctx.config.clone();
+                                if next.delete_rule(&sel) {
+                                    let msg = format!(
+                                        "{} {sel}",
+                                        strings(next.global.language).deleted_toast
+                                    );
+                                    if ctx.try_commit_config(next, Some(msg)) {
+                                        ctx.selected_rule =
+                                            filter_rules(&ctx.config.rules, &ctx.search_query)
+                                                .first()
+                                                .map(|(_, r)| r.name.clone());
+                                        ctx.invalidate();
+                                    }
                                 }
                             }
                         }
@@ -1185,6 +1197,7 @@ unsafe extern "system" fn main_wndproc(
                         } else if ctrl_id == ID_EDIT_SEARCH {
                             ctx.search_query = ctx.edits.get_text(ID_EDIT_SEARCH);
                             ctx.scroll_rules = 0.0;
+                            ctx.last_click = None;
                             ctx.invalidate();
                         }
                     }
@@ -1360,6 +1373,12 @@ unsafe extern "system" fn main_wndproc(
             return LRESULT(0);
         }
 
+        WM_NCDESTROY => {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
+        }
+
         _ => {}
     }
 
@@ -1493,6 +1512,20 @@ pub fn run_app(
     }
     .map_err(|e| format!("CreateWindowExW failed: {e}"))?;
 
+    struct WindowGuard(HWND);
+    impl Drop for WindowGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() && unsafe { IsWindow(Some(self.0)).as_bool() } {
+                unsafe {
+                    let _ = DestroyWindow(self.0);
+                    SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+                }
+            }
+        }
+    }
+    // Protects `hwnd` (and any child EDITs) on early return during initialization.
+    let _win_guard = WindowGuard(hwnd);
+
     let dpi = {
         let d = unsafe { GetDpiForWindow(hwnd) };
         if d > 0 { d } else { initial_dpi }
@@ -1581,6 +1614,9 @@ pub fn run_app(
             (&*ctx as *const RefCell<AppContext>) as isize,
         );
     }
+    // Declared after `ctx`, so on any exit path `hwnd` is destroyed (running WM_DESTROY
+    // and clearing GWLP_USERDATA) strictly BEFORE `ctx` drops.
+    let _bound_guard = WindowGuard(hwnd);
 
     // Re-adjust outer rect if actual monitor DPI differed from system DPI.
     if dpi != initial_dpi {
@@ -1609,9 +1645,5 @@ pub fn run_app(
         }
     }
 
-    // Clear GWLP_USERDATA before `ctx` drops so any late teardown messages never dereference it.
-    unsafe {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-    }
     Ok(())
 }

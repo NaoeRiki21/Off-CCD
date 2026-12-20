@@ -16,16 +16,16 @@ use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindow
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
     GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, LoadCursorW, MessageBoxW, PostMessageW, RegisterClassExW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-    TrackPopupMenuEx, TranslateMessage, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW,
-    ES_AUTOHSCROLL, GWLP_USERDATA, HMENU, IDC_ARROW, IDYES, MB_DEFBUTTON2, MB_ICONERROR,
-    MB_ICONQUESTION, MB_OK, MB_YESNO, MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING,
-    MF_UNCHECKED, MSG, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_LEFTALIGN,
-    TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE,
-    WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND,
-    WM_KEYDOWN, WM_KILLFOCUS,
-    WM_NCCREATE, WM_NULL, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU,
+    GetWindowTextW, IsDialogMessageW, IsWindow, LoadCursorW, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
+    SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenuEx, TranslateMessage,
+    BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU,
+    IDC_ARROW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO, MF_CHECKED,
+    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_NCCREATE,
+    WM_NCDESTROY, WM_NULL, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU,
     WS_TABSTOP, WS_VISIBLE,
 };
 
@@ -408,6 +408,11 @@ unsafe extern "system" fn edit_subclass_proc(
                 )
             };
         }
+        WM_NCDESTROY => {
+            unsafe {
+                let _ = RemoveWindowSubclass(hwnd, Some(edit_subclass_proc), uid_subclass);
+            }
+        }
         _ => {}
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
@@ -587,15 +592,17 @@ impl EditControls {
 
 impl Drop for EditControls {
     fn drop(&mut self) {
+        // Primary removal happens inside `edit_subclass_proc` on `WM_NCDESTROY`.
+        // This fallback only runs if the child windows are still alive during drop.
         unsafe {
-            if !self.target.is_invalid() {
-                let _ = RemoveWindowSubclass(self.target, Some(edit_subclass_proc), ID_EDIT_TARGET);
-            }
-            if !self.search.is_invalid() {
-                let _ = RemoveWindowSubclass(self.search, Some(edit_subclass_proc), ID_EDIT_SEARCH);
-            }
-            if !self.mask.is_invalid() {
-                let _ = RemoveWindowSubclass(self.mask, Some(edit_subclass_proc), ID_EDIT_MASK);
+            for (hwnd, uid) in [
+                (self.target, ID_EDIT_TARGET),
+                (self.search, ID_EDIT_SEARCH),
+                (self.mask, ID_EDIT_MASK),
+            ] {
+                if !hwnd.is_invalid() && IsWindow(Some(hwnd)).as_bool() {
+                    let _ = RemoveWindowSubclass(hwnd, Some(edit_subclass_proc), uid);
+                }
             }
         }
     }
@@ -1033,13 +1040,18 @@ unsafe extern "system" fn rename_dialog_proc(
             return LRESULT(0);
         }
         WM_DESTROY => {
-            if !state.edit.is_invalid() {
+            if !state.edit.is_invalid() && unsafe { IsWindow(Some(state.edit)).as_bool() } {
                 unsafe {
                     let _ = RemoveWindowSubclass(state.edit, Some(rename_edit_subclass), 1);
                 }
                 state.edit = HWND::default();
             }
             return LRESULT(0);
+        }
+        WM_NCDESTROY => {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            }
         }
         _ => {}
     }
@@ -1052,7 +1064,7 @@ unsafe extern "system" fn rename_edit_subclass(
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
-    _uid: usize,
+    uid_subclass: usize,
     ref_data: usize,
 ) -> LRESULT {
     let dlg = HWND(ref_data as *mut c_void);
@@ -1068,17 +1080,43 @@ unsafe extern "system" fn rename_edit_subclass(
         }
     } else if msg == WM_CHAR && (wparam.0 == 13 || wparam.0 == 10 || wparam.0 == 27) {
         return LRESULT(0);
+    } else if msg == WM_NCDESTROY {
+        unsafe {
+            let _ = RemoveWindowSubclass(hwnd, Some(rename_edit_subclass), uid_subclass);
+        }
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
 }
 
 struct ParentEnableGuard(HWND);
+impl ParentEnableGuard {
+    fn new(parent: HWND) -> Self {
+        if !parent.is_invalid() {
+            unsafe {
+                let _ = EnableWindow(parent, false);
+            }
+        }
+        Self(parent)
+    }
+}
 impl Drop for ParentEnableGuard {
     fn drop(&mut self) {
         if !self.0.is_invalid() {
             unsafe {
                 let _ = EnableWindow(self.0, true);
                 let _ = SetForegroundWindow(self.0);
+            }
+        }
+    }
+}
+
+struct DialogDestroyGuard(HWND);
+impl Drop for DialogDestroyGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() && unsafe { IsWindow(Some(self.0)).as_bool() } {
+            unsafe {
+                SetWindowLongPtrW(self.0, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(self.0);
             }
         }
     }
@@ -1144,6 +1182,7 @@ pub fn prompt_rename_preset(
     };
 
     let title_w = to_wide_null(title);
+    let font = create_ui_font(dpi, false, 12.5);
     let dlg = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
@@ -1162,6 +1201,11 @@ pub fn prompt_rename_preset(
     }
     .ok()?;
 
+    // Drop order: `_dlg_guard` destroys `dlg` (and clears GWLP_USERDATA) before
+    // `_parent_guard` re-enables `parent`, then `font` and `state` drop cleanly.
+    let _parent_guard = ParentEnableGuard::new(parent);
+    let _dlg_guard = DialogDestroyGuard(dlg);
+
     let _ = apply_dwm(dlg, is_dark);
 
     let mut client = RECT::default();
@@ -1169,7 +1213,6 @@ pub fn prompt_rename_preset(
     let cw = client.right - client.left;
     let ch = client.bottom - client.top;
     let pad = dip_to_px(16.0, dpi);
-    let font = create_ui_font(dpi, false, 12.5);
 
     let prompt_w = to_wide_null(prompt);
     let lbl = unsafe {
@@ -1269,11 +1312,6 @@ pub fn prompt_rename_preset(
     }
 
     unsafe {
-        let _ = EnableWindow(parent, false);
-    }
-    let _guard = ParentEnableGuard(parent);
-
-    unsafe {
         let _ = ShowWindow(dlg, SW_SHOW);
         if !state.edit.is_invalid() {
             let _ = SetFocus(Some(state.edit));
@@ -1285,12 +1323,18 @@ pub fn prompt_rename_preset(
     let mut msg = MSG::default();
     while !state.done {
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
-        if ret.0 <= 0 {
+        if ret.0 == 0 {
+            unsafe { PostQuitMessage(msg.wParam.0 as i32) };
+            break;
+        }
+        if ret.0 < 0 {
             break;
         }
         unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+            if !IsDialogMessageW(dlg, &msg).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
     }
 
