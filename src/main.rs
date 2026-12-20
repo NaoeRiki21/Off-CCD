@@ -12,5 +12,7 @@ mod i18n;
 mod monitor;
 #[allow(dead_code)]
 mod topology;
+#[allow(dead_code)]
+mod tray;
 
 fn main() {}
