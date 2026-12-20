@@ -193,7 +193,9 @@ Off-CCD/
   - `topology`：双 CCD 16C/32T（连续/交错 SMT 编号）、单 CCD、禁用 SMT、仅 Core 0、Core 0 开关、custom_mask、64 线程边界与摘要文案。
   - `config`：UTF-16 LE BOM 往返、中文进程名 `直播伴侣.exe`、旧版 `High`/`Low` 到 `Priority` 迁移、保留未知节/注释、黑名单过滤、原子写入失败保护、`Global`/`Presets` 不混入规则列表。
   - `monitor`：PID 复用（同 PID 不同 `creation_time` 必须重新应用）、`SkipUnchanged` 跳过逻辑、规则版本号递增触发重算、已退出 PID 缓存回收。
-- **性能验收**：在本机实测新编译的 `Off-CCD.exe` 载入 `ProcessConfig.ini` 后，连续采样 10 秒：`WmiPrvSE.exe` 由 Off-CCD 触发的查询数为 **`0`**，`Off-CCD.exe` 自身平均 CPU **< 0.1%**，工作集内存 **< 10 MB**（目标 2–6 MB）。
+- **性能与零泄漏验收**：在本机实测新编译的 `Off-CCD.exe` 载入 `ProcessConfig.ini` 后，连续运行压测（高频切换视图/开关/打开关闭菜单 + 后台多轮 1s 扫描）：
+  - `WmiPrvSE.exe` 由 Off-CCD 触发的查询数为 **`0`**，`Off-CCD.exe` 自身平均 CPU **< 0.1%**，工作集内存 **< 10 MB**（目标 2–6 MB）。
+  - **内存 / 句柄 / GDI 零泄漏**：所有 `HANDLE`（`CreateToolhelp32Snapshot`、`OpenProcess`、互斥量、事件）与 GDI 资源（`HICON`、`HBRUSH`、`HFONT`、`HMENU`）必须通过 RAII `Drop` 守卫自动释放；Direct2D/DirectWrite `ID2D1SolidColorBrush` 等高频绘图对象按主题缓存复用（严禁在 `WM_PAINT` 循环内反复创建对象或泄漏 `HMENU`/`HICON`）；`applied_cache` 与 UI 快照表每轮扫描自动回收已退出 PID；通过连续多轮压测对比 **Private Bytes / Handle Count / GDI Objects / USER Objects** 必须保持平稳不持续上涨。
 - **GitHub Actions（`.github/workflows/build.yml`）**：
   - 触发：`push` 到 `main` / `pull_request` 时跑 `cargo test` + `cargo build --release` 校验；推送 `v*` 标签时额外通过 `softprops/action-gh-release@v2` 发布单文件 `Off-CCD.exe`。
   - 使用 `dtolnay/rust-toolchain@stable` 与 `Swatinem/rust-cache@v2`。
