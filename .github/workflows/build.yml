@@ -1,13 +1,16 @@
-name: Build and Release OCCD
+name: Build and Release Off-CCD
 
 on:
   push:
+    branches:
+      - main
     tags:
-      - "v*" # 当你推送以 v 开头的标签时（如 v1.0, v1.1）触发
-  workflow_dispatch: # 允许手动触发
+      - "v*"
+  pull_request:
+  workflow_dispatch:
 
 permissions:
-  contents: write  # 必须开启写入权限，否则无法创建 Release
+  contents: write
 
 jobs:
   build:
@@ -17,21 +20,25 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: AHK2Exe GitHub Action
-        uses: MohamedSaidSallam/AHK2Exe-GitHub-Action@v1
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          in: Off-CCD.ahk
-          out: Off-CCD.exe
-          icon: logo.ico
-          ahk_version_tag: v2.0.19
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
       - name: Create Release and Upload EXE
         uses: softprops/action-gh-release@v2
-        if: startsWith(github.ref, 'refs/tags/') # 仅在有标签推送时执行发布
+        if: startsWith(github.ref, 'refs/tags/')
         with:
-          files: Off-CCD.exe
-          # 自动生成版本说明
+          files: target/x86_64-pc-windows-msvc/release/Off-CCD.exe
           generate_release_notes: true
-          # 设置为正式版
           draft: false
           prerelease: false

@@ -1,2 +1,7 @@
 /.worktrees
 /.superpowers
+/target
+/*.exe
+/*.log
+/*.tmp
+/test_*.ahk
