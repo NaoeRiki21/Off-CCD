@@ -102,7 +102,7 @@ pub struct AppContext {
     pub rules_content_h: f32,
     pub matrix_content_h: f32,
     pub hit_zones: Vec<HitZone>,
-    pub hover_idx: Option<usize>,
+    pub hover_action: Option<HitAction>,
     pub toast: Option<(String, Instant)>,
     pub toast_timer_active: bool,
     pub last_click: Option<(usize, Instant)>,
@@ -151,7 +151,9 @@ impl AppContext {
     fn rebuild_edit_brush(&mut self) {
         let palette = Palette::for_dark(self.is_dark);
         let bg_ref = COLORREF(palette.edit_bg_rgb().to_colorref());
-        self.edit_bg_brush = OwnedBrush::new(unsafe { CreateSolidBrush(bg_ref) });
+        if let Some(brush) = OwnedBrush::new(unsafe { CreateSolidBrush(bg_ref) }) {
+            self.edit_bg_brush = Some(brush);
+        }
     }
 
     fn rebuild_fonts(&mut self) {
@@ -207,10 +209,8 @@ impl AppContext {
         let expiry = Instant::now() + Duration::from_millis(TOAST_DURATION_MS as u64);
         self.toast = Some((msg, expiry));
         if !self.hwnd.is_invalid() {
-            unsafe {
-                let _ = SetTimer(Some(self.hwnd), TIMER_ID_TOAST, TOAST_DURATION_MS, None);
-            }
-            self.toast_timer_active = true;
+            let timer_id = unsafe { SetTimer(Some(self.hwnd), TIMER_ID_TOAST, TOAST_DURATION_MS, None) };
+            self.toast_timer_active = timer_id != 0;
         }
         self.invalidate();
     }
@@ -264,7 +264,7 @@ impl AppContext {
             return;
         }
         self.view = next;
-        self.hover_idx = None;
+        self.hover_action = None;
         self.last_click = None;
         self.hit_zones.clear();
         if next == ViewKind::Matrix {
@@ -446,25 +446,13 @@ impl AppContext {
         self.invalidate();
     }
 
-    fn open_config_dir(&self) {
-        let dir = self
-            .config_path
+    fn config_dir_path(&self) -> PathBuf {
+        self.config_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .map(|p| p.to_path_buf())
             .or_else(|| self.exe_path.parent().map(|p| p.to_path_buf()))
-            .unwrap_or_else(|| PathBuf::from("."));
-        let dir_w = to_wide_null(&dir.to_string_lossy());
-        unsafe {
-            let _ = ShellExecuteW(
-                Some(self.hwnd),
-                w!("open"),
-                PCWSTR(dir_w.as_ptr()),
-                None,
-                None,
-                SW_SHOWNORMAL,
-            );
-        }
+            .unwrap_or_else(|| PathBuf::from("."))
     }
 
     fn client_dims(&self) -> (u32, u32, f32, f32) {
@@ -484,10 +472,7 @@ impl AppContext {
             .toast
             .as_ref()
             .and_then(|(text, exp)| (now < *exp).then_some(text.as_str()));
-        let hover_action = self
-            .hover_idx
-            .and_then(|i| self.hit_zones.get(i))
-            .map(|z| z.action);
+        let hover_action = self.hover_action;
 
         let state = RenderState {
             view: self.view,
@@ -540,6 +525,20 @@ enum DeferredUiAction {
     OpenConfigDir,
     ToggleTrayVisibilityWindow,
     ExitApp,
+}
+
+fn shell_open_dir(hwnd: HWND, dir: &std::path::Path) {
+    let dir_w = to_wide_null(&dir.to_string_lossy());
+    unsafe {
+        let _ = ShellExecuteW(
+            Some(hwnd),
+            w!("open"),
+            PCWSTR(dir_w.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        );
+    }
 }
 
 fn bring_window_to_front(hwnd: HWND) {
@@ -695,7 +694,8 @@ fn run_deferred_action(cell: &RefCell<AppContext>, hwnd: HWND, action: DeferredU
                     ctx.try_commit_config(next, Some(msg));
                 }
                 SettingsAction::OpenConfigDir => {
-                    cell.borrow().open_config_dir();
+                    let dir = cell.borrow().config_dir_path();
+                    shell_open_dir(hwnd, &dir);
                 }
                 SettingsAction::ResetAll => {
                     run_deferred_action(cell, hwnd, DeferredUiAction::ConfirmResetAll);
@@ -799,7 +799,8 @@ fn run_deferred_action(cell: &RefCell<AppContext>, hwnd: HWND, action: DeferredU
             }
         }
         DeferredUiAction::OpenConfigDir => {
-            cell.borrow().open_config_dir();
+            let dir = cell.borrow().config_dir_path();
+            shell_open_dir(hwnd, &dir);
         }
         DeferredUiAction::ToggleTrayVisibilityWindow => {
             let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
@@ -934,7 +935,7 @@ unsafe extern "system" fn main_wndproc(
                 let over_zone = cell
                     .try_borrow()
                     .ok()
-                    .is_some_and(|c| c.hover_idx.is_some());
+                    .is_some_and(|c| c.hover_action.is_some());
                 let cursor_id = if over_zone { IDC_HAND } else { IDC_ARROW };
                 if let Ok(cursor) = unsafe { LoadCursorW(None, cursor_id) } {
                     unsafe { SetCursor(Some(cursor)) };
@@ -960,9 +961,9 @@ unsafe extern "system" fn main_wndproc(
                 }
                 let x = px_to_dip(x_px, ctx.dpi);
                 let y = px_to_dip(y_px, ctx.dpi);
-                let new_hover = hit_test(&ctx.hit_zones, x, y).map(|(idx, _)| idx);
-                if new_hover != ctx.hover_idx {
-                    ctx.hover_idx = new_hover;
+                let new_hover = hit_test(&ctx.hit_zones, x, y).map(|(_, action)| action);
+                if new_hover != ctx.hover_action {
+                    ctx.hover_action = new_hover;
                     ctx.invalidate();
                 }
             }
@@ -972,7 +973,7 @@ unsafe extern "system" fn main_wndproc(
         WM_MOUSELEAVE => {
             if let Ok(mut ctx) = cell.try_borrow_mut() {
                 ctx.tracking_mouse = false;
-                if ctx.hover_idx.take().is_some() {
+                if ctx.hover_action.take().is_some() {
                     ctx.invalidate();
                 }
             }
@@ -1000,6 +1001,7 @@ unsafe extern "system" fn main_wndproc(
                             );
                             if (next - ctx.scroll_rules).abs() > 0.1 {
                                 ctx.scroll_rules = next;
+                                ctx.hover_action = None;
                                 ctx.invalidate();
                             }
                         }
@@ -1014,6 +1016,7 @@ unsafe extern "system" fn main_wndproc(
                             );
                             if (next - ctx.scroll_matrix).abs() > 0.1 {
                                 ctx.scroll_matrix = next;
+                                ctx.hover_action = None;
                                 ctx.invalidate();
                             }
                         }
@@ -1120,6 +1123,7 @@ unsafe extern "system" fn main_wndproc(
                                         strings(next.global.language).deleted_toast
                                     );
                                     if ctx.try_commit_config(next, Some(msg)) {
+                                        ctx.hover_action = None;
                                         ctx.selected_rule =
                                             filter_rules(&ctx.config.rules, &ctx.search_query)
                                                 .first()
@@ -1198,6 +1202,7 @@ unsafe extern "system" fn main_wndproc(
                             ctx.search_query = ctx.edits.get_text(ID_EDIT_SEARCH);
                             ctx.scroll_rules = 0.0;
                             ctx.last_click = None;
+                            ctx.hover_action = None;
                             ctx.invalidate();
                         }
                     }
@@ -1266,10 +1271,9 @@ unsafe extern "system" fn main_wndproc(
         WM_TIMER => {
             if wparam.0 == TIMER_ID_TOAST {
                 if let Ok(mut ctx) = cell.try_borrow_mut() {
-                    let expired = ctx
-                        .toast
-                        .as_ref()
-                        .is_none_or(|(_, exp)| Instant::now() >= *exp);
+                    let expired = ctx.toast.as_ref().is_none_or(|(_, exp)| {
+                        *exp <= Instant::now() + Duration::from_millis(50)
+                    });
                     if expired {
                         ctx.toast = None;
                         unsafe {
@@ -1574,7 +1578,7 @@ pub fn run_app(
         rules_content_h: 0.0,
         matrix_content_h: 0.0,
         hit_zones: Vec::with_capacity(64),
-        hover_idx: None,
+        hover_action: None,
         toast: None,
         toast_timer_active: false,
         last_click: None,

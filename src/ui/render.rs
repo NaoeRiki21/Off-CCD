@@ -532,10 +532,14 @@ impl Renderer {
                 height: state.client_h_px.max(1),
             };
             if self.cached_size.width != size.width || self.cached_size.height != size.height {
-                unsafe {
-                    let _ = rt.Resize(&size);
+                match unsafe { rt.Resize(&size) } {
+                    Ok(()) => self.cached_size = size,
+                    Err(err) => {
+                        self.target = None;
+                        self.brushes = None;
+                        return Err(err);
+                    }
                 }
-                self.cached_size = size;
             }
             if (self.cached_dpi - dpi_f).abs() > 0.01 {
                 unsafe { rt.SetDpi(dpi_f, dpi_f) };
@@ -1346,7 +1350,7 @@ fn draw_rules_view(
                     .get(&rule.name.to_lowercase())
                     .copied()
                     .unwrap_or(0);
-                let run_w = 50.0;
+                let run_w = 60.0;
                 let summary = summarize_rule(&rule.flags, state.topology, lang);
                 let tag_w = (approx_text_width(&summary, 10.5) + 18.0).clamp(48.0, 136.0);
 

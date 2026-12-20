@@ -1040,6 +1040,7 @@ unsafe extern "system" fn rename_dialog_proc(
             return LRESULT(0);
         }
         WM_DESTROY => {
+            state.done = true;
             if !state.edit.is_invalid() && unsafe { IsWindow(Some(state.edit)).as_bool() } {
                 unsafe {
                     let _ = RemoveWindowSubclass(state.edit, Some(rename_edit_subclass), 1);
@@ -1101,7 +1102,7 @@ impl ParentEnableGuard {
 }
 impl Drop for ParentEnableGuard {
     fn drop(&mut self) {
-        if !self.0.is_invalid() {
+        if !self.0.is_invalid() && unsafe { IsWindow(Some(self.0)).as_bool() } {
             unsafe {
                 let _ = EnableWindow(self.0, true);
                 let _ = SetForegroundWindow(self.0);
