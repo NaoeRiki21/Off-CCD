@@ -5,7 +5,11 @@ mod autostart;
 #[allow(dead_code)]
 mod config;
 #[allow(dead_code)]
+mod handles;
+#[allow(dead_code)]
 mod i18n;
+#[allow(dead_code)]
+mod monitor;
 #[allow(dead_code)]
 mod topology;
 
