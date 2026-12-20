@@ -4,10 +4,13 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{FILETIME, HANDLE, HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_BAD_LENGTH, FILETIME, HANDLE, HWND, LPARAM, WIN32_ERROR, WPARAM,
+};
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next,
-    PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
+    CREATE_TOOLHELP_SNAPSHOT_FLAGS, PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD,
+    THREADENTRY32,
 };
 use windows::Win32::System::SystemInformation::GROUP_AFFINITY;
 use windows::Win32::System::Threading::{
@@ -94,14 +97,14 @@ struct CompiledRule {
 }
 
 struct SharedState {
-    rules: HashMap<String, CompiledRule>,
+    rules: Arc<HashMap<String, CompiledRule>>,
     rule_revision: u64,
     interval_sec: u32,
     skip_unchanged: bool,
     paused: bool,
     stop: bool,
     force_next_scan: bool,
-    topology: Topology,
+    topology: Arc<Topology>,
     snapshot: MonitorSnapshot,
     wake_seq: u64,
 }
@@ -142,20 +145,26 @@ fn collect_running_names(entries: &[ProcessEntry]) -> Vec<String> {
     unique.into_values().collect()
 }
 
-pub fn enumerate_processes() -> Vec<ProcessEntry> {
-    let Ok(raw_snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
-        return Vec::new();
-    };
-    let Some(snap) = OwnedHandle::new(raw_snap) else {
-        return Vec::new();
-    };
+fn create_toolhelp_snapshot(flags: CREATE_TOOLHELP_SNAPSHOT_FLAGS) -> Option<OwnedHandle> {
+    for _ in 0..=3 {
+        match unsafe { CreateToolhelp32Snapshot(flags, 0) } {
+            Ok(raw) => return OwnedHandle::new(raw),
+            Err(err) if WIN32_ERROR::from_error(&err) == Some(ERROR_BAD_LENGTH) => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+fn try_enumerate_processes() -> Option<Vec<ProcessEntry>> {
+    let snap = create_toolhelp_snapshot(TH32CS_SNAPPROCESS)?;
 
     let mut entry = PROCESSENTRY32W {
         dwSize: size_of::<PROCESSENTRY32W>() as u32,
         ..Default::default()
     };
     if unsafe { Process32FirstW(snap.raw(), &mut entry) }.is_err() {
-        return Vec::new();
+        return None;
     }
 
     let mut out = Vec::new();
@@ -179,7 +188,11 @@ pub fn enumerate_processes() -> Vec<ProcessEntry> {
         }
     }
 
-    out
+    Some(out)
+}
+
+pub fn enumerate_processes() -> Vec<ProcessEntry> {
+    try_enumerate_processes().unwrap_or_default()
 }
 
 pub fn list_running_names() -> Vec<String> {
@@ -195,12 +208,9 @@ fn get_creation_time(handle: HANDLE) -> Option<u64> {
     Some(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
 }
 
-fn apply_thread_group_affinity(pid: u32, group: u16, mask: u64) -> bool {
-    let Ok(raw_snap) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) }) else {
-        return false;
-    };
-    let Some(snap) = OwnedHandle::new(raw_snap) else {
-        return false;
+fn snapshot_threads_by_pid() -> HashMap<u32, Vec<u32>> {
+    let Some(snap) = create_toolhelp_snapshot(TH32CS_SNAPTHREAD) else {
+        return HashMap::new();
     };
 
     let mut entry = THREADENTRY32 {
@@ -208,8 +218,35 @@ fn apply_thread_group_affinity(pid: u32, group: u16, mask: u64) -> bool {
         ..Default::default()
     };
     if unsafe { Thread32First(snap.raw(), &mut entry) }.is_err() {
-        return false;
+        return HashMap::new();
     }
+
+    let mut by_pid: HashMap<u32, Vec<u32>> = HashMap::new();
+    loop {
+        by_pid
+            .entry(entry.th32OwnerProcessID)
+            .or_default()
+            .push(entry.th32ThreadID);
+
+        entry.dwSize = size_of::<THREADENTRY32>() as u32;
+        if unsafe { Thread32Next(snap.raw(), &mut entry) }.is_err() {
+            break;
+        }
+    }
+
+    by_pid
+}
+
+fn apply_thread_group_affinity(
+    pid: u32,
+    group: u16,
+    mask: u64,
+    thread_cache: &mut Option<HashMap<u32, Vec<u32>>>,
+) -> bool {
+    let by_pid = thread_cache.get_or_insert_with(snapshot_threads_by_pid);
+    let Some(tids) = by_pid.get(&pid) else {
+        return false;
+    };
 
     let ga = GROUP_AFFINITY {
         Mask: mask as usize,
@@ -218,40 +255,41 @@ fn apply_thread_group_affinity(pid: u32, group: u16, mask: u64) -> bool {
     };
 
     let mut any_ok = false;
-    loop {
-        if entry.th32OwnerProcessID == pid {
-            if let Ok(raw_thread) = unsafe {
-                OpenThread(THREAD_SET_LIMITED_INFORMATION, false, entry.th32ThreadID)
-            } {
-                if let Some(thread) = OwnedHandle::new(raw_thread) {
-                    if unsafe { SetThreadGroupAffinity(thread.raw(), &ga, None) }.as_bool() {
-                        any_ok = true;
-                    }
+    for &tid in tids {
+        if let Ok(raw_thread) = unsafe { OpenThread(THREAD_SET_LIMITED_INFORMATION, false, tid) } {
+            if let Some(thread) = OwnedHandle::new(raw_thread) {
+                if unsafe { SetThreadGroupAffinity(thread.raw(), &ga, None) }.as_bool() {
+                    any_ok = true;
                 }
             }
-        }
-
-        entry.dwSize = size_of::<THREADENTRY32>() as u32;
-        if unsafe { Thread32Next(snap.raw(), &mut entry) }.is_err() {
-            break;
         }
     }
 
     any_ok
 }
 
-fn apply_affinity(handle: HANDLE, pid: u32, mask: GroupMask, single_group: bool) -> bool {
+fn apply_affinity(
+    handle: HANDLE,
+    pid: u32,
+    mask: GroupMask,
+    single_group: bool,
+    thread_cache: &mut Option<HashMap<u32, Vec<u32>>>,
+) -> bool {
     if mask.mask == 0 {
         return false;
     }
     if mask.group == 0 {
-        let ok = unsafe { SetProcessAffinityMask(handle, mask.mask as usize) }.is_ok();
-        if ok || single_group {
-            return ok;
+        match unsafe { SetProcessAffinityMask(handle, mask.mask as usize) } {
+            Ok(()) => return true,
+            Err(err) => {
+                if single_group || WIN32_ERROR::from_error(&err) == Some(ERROR_ACCESS_DENIED) {
+                    return false;
+                }
+            }
         }
     }
     // Windows has no SetProcessGroupAffinity; fall back to per-thread SetThreadGroupAffinity.
-    apply_thread_group_affinity(pid, mask.group, mask.mask)
+    apply_thread_group_affinity(pid, mask.group, mask.mask, thread_cache)
 }
 
 fn apply_mask_and_priority(
@@ -260,8 +298,9 @@ fn apply_mask_and_priority(
     mask: GroupMask,
     priority: Priority,
     single_group: bool,
+    thread_cache: &mut Option<HashMap<u32, Vec<u32>>>,
 ) -> bool {
-    let affinity_ok = apply_affinity(handle, pid, mask, single_group);
+    let affinity_ok = apply_affinity(handle, pid, mask, single_group, thread_cache);
     let priority_ok = match priority.to_win32_class() {
         Some(cls) => unsafe { SetPriorityClass(handle, PROCESS_CREATION_FLAGS(cls)) }.is_ok(),
         None => true,
@@ -269,15 +308,20 @@ fn apply_mask_and_priority(
     affinity_ok && priority_ok
 }
 
+fn should_reset_process(pid: u32, name: &str, self_pid: u32) -> bool {
+    pid != 0 && pid != 4 && pid != self_pid && !is_blocked_process(name)
+}
+
 pub fn reset_all_processes(topo: &Topology) -> usize {
     let self_pid = std::process::id();
     let full = topo.default_group_mask();
     let single_group = topo.is_single_group();
     let access = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION;
+    let mut thread_cache: Option<HashMap<u32, Vec<u32>>> = None;
     let mut restored = 0usize;
 
     for proc in enumerate_processes() {
-        if proc.pid == 0 || proc.pid == 4 || proc.pid == self_pid {
+        if !should_reset_process(proc.pid, &proc.name, self_pid) {
             continue;
         }
         let Ok(raw) = (unsafe { OpenProcess(access, false, proc.pid) }) else {
@@ -287,7 +331,8 @@ pub fn reset_all_processes(topo: &Topology) -> usize {
             continue;
         };
 
-        let affinity_ok = apply_affinity(handle.raw(), proc.pid, full, single_group);
+        let affinity_ok =
+            apply_affinity(handle.raw(), proc.pid, full, single_group, &mut thread_cache);
         let priority_ok = unsafe { SetPriorityClass(handle.raw(), NORMAL_PRIORITY_CLASS) }.is_ok();
         if affinity_ok || priority_ok {
             restored += 1;
@@ -303,9 +348,9 @@ fn scan_once(
     skip_unchanged: bool,
     topo: &Topology,
     cache: &mut MonitorCache,
-) -> MonitorSnapshot {
+) -> Option<MonitorSnapshot> {
     let start = Instant::now();
-    let processes = enumerate_processes();
+    let processes = try_enumerate_processes()?;
     let self_pid = std::process::id();
     let single_group = topo.is_single_group();
     let force_apply = !skip_unchanged;
@@ -314,6 +359,7 @@ fn scan_once(
     let mut alive_pids = HashSet::with_capacity(processes.len());
     let mut running_map: BTreeMap<String, String> = BTreeMap::new();
     let mut active_pid_counts: HashMap<String, usize> = HashMap::new();
+    let mut thread_cache: Option<HashMap<u32, Vec<u32>>> = None;
 
     for proc in processes {
         alive_pids.insert(proc.pid);
@@ -321,14 +367,14 @@ fn scan_once(
             .entry(proc.name_lower.clone())
             .or_insert_with(|| proc.name.clone());
 
+        if proc.pid == self_pid {
+            continue;
+        }
+
         let Some(&rule) = rules.get(&proc.name_lower) else {
             continue;
         };
         *active_pid_counts.entry(proc.name_lower).or_insert(0) += 1;
-
-        if proc.pid == self_pid {
-            continue;
-        }
 
         let Ok(raw) = (unsafe { OpenProcess(access, false, proc.pid) }) else {
             continue;
@@ -352,6 +398,7 @@ fn scan_once(
             rule.mask,
             rule.priority,
             single_group,
+            &mut thread_cache,
         );
         if applied {
             if let Some(ct) = creation_time {
@@ -374,12 +421,12 @@ fn scan_once(
     let running_names = running_map.into_values().collect();
     let last_scan_us = start.elapsed().as_micros() as u64;
 
-    MonitorSnapshot {
+    Some(MonitorSnapshot {
         active_pid_counts,
         running_names,
         last_scan_us,
         total_active_pids,
-    }
+    })
 }
 
 fn lock_shared(shared: &(Mutex<SharedState>, Condvar)) -> std::sync::MutexGuard<'_, SharedState> {
@@ -412,12 +459,12 @@ fn worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>, notify_hwnd: isize) {
             let force_once = state.force_next_scan;
             state.force_next_scan = false;
             (
-                state.rules.clone(),
+                Arc::clone(&state.rules),
                 state.rule_revision,
                 state.interval_sec.max(1),
                 state.skip_unchanged,
                 force_once,
-                state.topology.clone(),
+                Arc::clone(&state.topology),
                 state.wake_seq,
             )
         };
@@ -430,16 +477,19 @@ fn worker_loop(shared: Arc<(Mutex<SharedState>, Condvar)>, notify_hwnd: isize) {
             &mut cache,
         );
 
+        let updated = snapshot.is_some();
         let should_exit = {
             let mut state = lock_shared(&shared);
-            state.snapshot = snapshot;
+            if let Some(snap) = snapshot {
+                state.snapshot = snap;
+            }
             state.stop
         };
         if should_exit {
             return;
         }
 
-        if notify_hwnd != 0 {
+        if updated && notify_hwnd != 0 {
             unsafe {
                 let _ = PostMessageW(
                     Some(HWND(notify_hwnd as *mut core::ffi::c_void)),
@@ -467,7 +517,7 @@ pub struct MonitorController {
 
 impl MonitorController {
     pub fn start(topo: Topology, cfg: &Config, notify_hwnd: Option<isize>) -> Self {
-        let rules = compile_rules(cfg, &topo);
+        let rules = Arc::new(compile_rules(cfg, &topo));
         let shared = Arc::new((
             Mutex::new(SharedState {
                 rules,
@@ -477,7 +527,7 @@ impl MonitorController {
                 paused: cfg.global.paused,
                 stop: false,
                 force_next_scan: false,
-                topology: topo,
+                topology: Arc::new(topo),
                 snapshot: MonitorSnapshot::default(),
                 wake_seq: 0,
             }),
@@ -497,20 +547,37 @@ impl MonitorController {
     pub fn update_config(&self, cfg: &Config) {
         let mut state = lock_shared(&self.shared);
         let new_rules = compile_rules(cfg, &state.topology);
-        if new_rules != state.rules {
-            state.rules = new_rules;
+        let mut changed = false;
+        if new_rules != *state.rules {
+            state.rules = Arc::new(new_rules);
             state.rule_revision = state.rule_revision.wrapping_add(1);
+            changed = true;
         }
-        state.interval_sec = cfg.global.interval_sec.max(1);
-        state.skip_unchanged = cfg.global.skip_unchanged;
-        state.paused = cfg.global.paused;
-        state.wake_seq = state.wake_seq.wrapping_add(1);
-        drop(state);
-        self.shared.1.notify_all();
+        let new_interval = cfg.global.interval_sec.max(1);
+        if new_interval != state.interval_sec {
+            state.interval_sec = new_interval;
+            changed = true;
+        }
+        if cfg.global.skip_unchanged != state.skip_unchanged {
+            state.skip_unchanged = cfg.global.skip_unchanged;
+            changed = true;
+        }
+        if cfg.global.paused != state.paused {
+            state.paused = cfg.global.paused;
+            changed = true;
+        }
+        if changed {
+            state.wake_seq = state.wake_seq.wrapping_add(1);
+            drop(state);
+            self.shared.1.notify_all();
+        }
     }
 
     pub fn trigger_scan_now(&self) {
         let mut state = lock_shared(&self.shared);
+        if state.paused {
+            return;
+        }
         state.force_next_scan = true;
         state.wake_seq = state.wake_seq.wrapping_add(1);
         drop(state);
@@ -691,35 +758,82 @@ mod tests {
         let mut paused_cfg = cfg.clone();
         paused_cfg.global.paused = true;
         let controller = MonitorController::start(topo, &paused_cfg, None);
-        let initial_rev = controller.shared.0.lock().unwrap().rule_revision;
+        let (initial_rev, initial_wake) = {
+            let s = controller.shared.0.lock().unwrap();
+            (s.rule_revision, s.wake_seq)
+        };
 
-        // Identical rules must not bump rule_revision.
+        // Identical rules must not bump rule_revision or wake_seq.
         controller.update_config(&paused_cfg);
-        assert_eq!(
-            controller.shared.0.lock().unwrap().rule_revision,
-            initial_rev
-        );
+        {
+            let s = controller.shared.0.lock().unwrap();
+            assert_eq!(s.rule_revision, initial_rev);
+            assert_eq!(s.wake_seq, initial_wake);
+        }
 
-        // Adding only a blocklisted process must not bump rule_revision.
+        // Changing only theme/language must not bump rule_revision or wake_seq.
+        let mut cosmetic = paused_cfg.clone();
+        cosmetic.global.theme = crate::config::ThemeMode::Dark;
+        cosmetic.global.language = crate::topology::Lang::En;
+        controller.update_config(&cosmetic);
+        {
+            let s = controller.shared.0.lock().unwrap();
+            assert_eq!(s.rule_revision, initial_rev);
+            assert_eq!(s.wake_seq, initial_wake);
+        }
+
+        // Adding only a blocklisted process must not bump rule_revision or wake_seq.
         let mut only_blocked_added = paused_cfg.clone();
         only_blocked_added.rules.push(ProcessRule {
             name: "csrss.exe".to_string(),
             flags: RuleFlags::default(),
         });
         controller.update_config(&only_blocked_added);
-        assert_eq!(
-            controller.shared.0.lock().unwrap().rule_revision,
-            initial_rev
-        );
+        {
+            let s = controller.shared.0.lock().unwrap();
+            assert_eq!(s.rule_revision, initial_rev);
+            assert_eq!(s.wake_seq, initial_wake);
+        }
 
-        // Changing an active rule must bump rule_revision.
+        // Changing an active rule must bump rule_revision and wake_seq.
         let mut changed = paused_cfg.clone();
         changed.rules[2].flags.priority = Priority::AboveNormal;
         controller.update_config(&changed);
-        assert_eq!(
-            controller.shared.0.lock().unwrap().rule_revision,
-            initial_rev + 1
-        );
+        {
+            let s = controller.shared.0.lock().unwrap();
+            assert_eq!(s.rule_revision, initial_rev + 1);
+            assert_eq!(s.wake_seq, initial_wake + 1);
+        }
+    }
+
+    #[test]
+    fn should_reset_process_skips_system_self_and_blocklist() {
+        let self_pid = std::process::id();
+        assert!(!should_reset_process(0, "System Idle Process", self_pid));
+        assert!(!should_reset_process(4, "System", self_pid));
+        assert!(!should_reset_process(self_pid, "Off_CCD.exe", self_pid));
+        assert!(!should_reset_process(1234, "explorer.exe", self_pid));
+        assert!(!should_reset_process(1235, "DWM.EXE", self_pid));
+        assert!(!should_reset_process(1236, "csrss.exe", self_pid));
+        assert!(should_reset_process(1237, "GameDemo.exe", self_pid));
+    }
+
+    #[test]
+    fn paused_controller_ignores_trigger_and_drops_cleanly() {
+        let topo = sample_topology();
+        let mut cfg = Config::default();
+        cfg.global.paused = true;
+        let controller = MonitorController::start(topo, &cfg, None);
+
+        let wake_before = controller.shared.0.lock().unwrap().wake_seq;
+        controller.trigger_scan_now();
+        {
+            let s = controller.shared.0.lock().unwrap();
+            assert!(!s.force_next_scan);
+            assert_eq!(s.wake_seq, wake_before);
+        }
+
+        drop(controller);
     }
 
     #[test]

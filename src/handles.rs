@@ -102,7 +102,7 @@ pub struct OwnedMutex {
 }
 
 impl OwnedMutex {
-    pub fn new(h: HANDLE, already_exists: bool) -> Option<Self> {
+    pub(crate) fn new(h: HANDLE, already_exists: bool) -> Option<Self> {
         (!h.is_invalid()).then_some(Self {
             handle: h,
             already_exists,
@@ -167,6 +167,7 @@ mod tests {
             .as_nanos();
         let name = format!("Local\\OffCcdHandleTest_{}_{}", std::process::id(), stamp);
 
+        assert!(OwnedMutex::create_named("").is_none());
         assert!(OwnedMutex::create_named("bad\0name").is_none());
 
         let first = OwnedMutex::create_named(&name).expect("create first mutex");
