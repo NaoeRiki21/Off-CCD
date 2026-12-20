@@ -14,5 +14,7 @@ mod monitor;
 mod topology;
 #[allow(dead_code)]
 mod tray;
+#[allow(dead_code)]
+mod ui;
 
 fn main() {}
