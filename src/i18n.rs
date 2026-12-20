@@ -100,7 +100,7 @@ static ZH: Strings = Strings {
     priority: "优先级",
     mask_label: "亲和性掩码",
     mask_editable: "十六进制掩码（可编辑）",
-    open_matrix_prefix: "展开核可视化矩阵",
+    open_matrix_prefix: "展开核心矩阵",
     custom_cores_prefix: "自定义核心分布",
     save_and_apply: "保存并应用",
     search_placeholder: "搜索规则或进程名...",
@@ -434,6 +434,21 @@ mod tests {
         assert_eq!(strings(Lang::Zh).app_title, "Off-CCD");
         assert_eq!(strings(Lang::En).app_title, "Off-CCD");
         assert_ne!(strings(Lang::Zh).tab_edit, strings(Lang::En).tab_edit);
+    }
+
+    #[test]
+    fn placeholder_consistency_across_languages() {
+        for lang in [Lang::Zh, Lang::En] {
+            let s = strings(lang);
+            assert!(
+                s.scan_fmt.contains("{sec}"),
+                "{lang:?} scan_fmt missing {{sec}}"
+            );
+            assert!(
+                s.matrix_hint_selected.contains("{on}") && s.matrix_hint_selected.contains("{total}"),
+                "{lang:?} matrix_hint_selected missing {{on}} or {{total}}"
+            );
+        }
     }
 
     #[test]
