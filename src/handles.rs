@@ -120,6 +120,7 @@ impl OwnedMutex {
         Self::new(handle, already_exists)
     }
 
+    #[cfg(test)]
     pub fn raw(&self) -> HANDLE {
         self.handle
     }

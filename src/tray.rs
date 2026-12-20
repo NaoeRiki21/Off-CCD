@@ -136,6 +136,7 @@ impl TrayIcon {
         tray
     }
 
+    #[allow(dead_code)]
     pub fn taskbar_created_msg(&self) -> u32 {
         self.taskbar_created_msg
     }

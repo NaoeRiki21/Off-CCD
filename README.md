@@ -1,7 +1,8 @@
-# Off-CCD (OCCD)
+# Off-CCD (OCCD) v2
 
-This project's core code was developed with the assistance of Google Gemini.
-本项目核心代码由 Google Gemini 协作编写。
+轻量级 Windows CPU 亲和性与优先级管理工具，专为 AMD 多 CCD 处理器优化，现已使用 **Rust + 原生 Win32** 彻底重构。
+
+Lightweight Windows CPU affinity and priority manager optimized for AMD multi-CCD processors, rewritten in **Rust + native Win32**.
 
 [中文说明](#中文说明) | [English Description](#english-description)
 
@@ -9,81 +10,172 @@ This project's core code was developed with the assistance of Google Gemini.
 
 ## 中文说明
 
-Off-CCD (OCCD) 是一款基于 AutoHotkey v2 的轻量级 CPU 相关性与优先级管理工具。它专为追求极致性能的玩家设计，特别是针对 AMD 多 CCD 架构进行了深度优化。
+Off-CCD (OCCD) v2 是一款面向性能玩家与工作站用户的轻量级 CPU 调度辅助工具。通过将指定进程精准绑定到目标 CCD、关闭超线程（SMT）或调整进程优先级，降低跨 CCD 通信延迟与调度抖动。
 
-### 为什么选择 OCCD？
-相比于功能复杂、资源占用较高的 Process Lasso，OCCD 具有以下优势：
-- 极低占用：体积仅约 1MB，运行内存极低，无多余后台服务。
-- 极速交互：无需繁琐规则，输入框支持首字母起始匹配，自动识别运行进程。
-- 硬件优化：专为 AMD 处理器设计，一键绑定 CCD1 核心（如 16 线程处理器的核心 8-15），有效降低跨 CCD 延迟。
+### v2 核心升级
+
+- **原生重构与极简架构：** 采用 Rust + 原生 Win32 + Direct2D / DirectWrite 渲染，支持 Windows 11 DWM 圆角、Mica 材质与深浅色主题，不支持 Mica 的 Windows 10 自动回退为中性纯色底。
+- **彻底告别 WMI 轮询：** 监控引擎改用单次 `CreateToolhelp32Snapshot` 进程快照配合内存哈希索引，每周期 O(1) 查找规则，消除 v1 的 WMI `N+1` 查询风暴。
+- **零泄漏资源管理：** 全链路使用 RAII 句柄与 GDI/COM 守卫（`OwnedHandle`、`OwnedIcon`、`OwnedMenu`、`OwnedBrush`、`OwnedFont`、`OwnedMutex`、`ComGuard`），确保异常与退出路径无句柄泄漏。
+- **紧凑极简界面：** 采用方案 D 紧凑竖版布局与 S2 中性极简风，提供「策略编辑」「已保存规则」「核心可视化矩阵」三套视图。
+- **零运行库依赖：** 使用 `x86_64-pc-windows-msvc` 静态链接 CRT，单文件绿色运行，无需安装额外运行库。
+
+### v1 与 v2 性能对比
+
+实测基线来源：AMD Ryzen 9 8940HX（16C/32T）平台，分别在 25 条与 44 条规则下采样；v2 最终实测数据将在任务 11 压测后精准回填。
+
+| 指标 | v1 (AutoHotkey v2) | v2 (Rust + 原生 Win32) |
+| :--- | :--- | :--- |
+| 后台轮询方式 | 每 3 秒 N+1 次 `Win32_Process` WMI 查询 | 单次 `Toolhelp32Snapshot` 快照（零 WMI） |
+| 44 条规则 CPU 占用（单核） | 约 103.1%（`WmiPrvSE.exe` 90.1% + `Winmgmt` 9.4% + `Off-CCD.exe` 3.6%） | 目标 `< 0.1%`（待任务 11 回填） |
+| 25 条规则 CPU 占用（单核） | 约 57.8% | 目标 `< 0.1%`（待任务 11 回填） |
+| 常驻工作集内存 | — | 目标 2–6 MB（待任务 11 回填） |
+| 单文件 Release 体积 | 约 1 MB | 目标 `< 1.5 MB`（待任务 11 回填） |
 
 ### 核心功能
-- 智能识别：实时感知系统运行进程，支持模糊筛选，选中即自动加载历史策略。
-- 自动化处理：支持处理同名多进程（如 QQ、Chrome 的所有子进程），每 3 秒循环巡检。
-- 自定义预设槽位：
-  - 提供 3 个类似微星 Afterburner 的预设槽位，左键读取，右键保存或重命名。
-- 系统核心保护：禁止修改 explorer.exe 等关键系统进程，防止因 Windows 继承机制导致所有程序被错误限制。
-- 真正静默自启：通过计划任务实现开机静默且最高权限自启，彻底告别 UAC 弹窗烦恼。
 
-### 使用说明
-1. 下载运行：从 Releases 下载 Off-CCD.exe。(报毒忽略即可)
-2. 自动提权：直接双击运行即可，程序会自动请求所需的管理员权限。
-3. 配置进程：
-   - 在“目标程序”输入框开始输入，列表会根据首字母自动筛选当前运行的进程。
-   - 选中目标后，勾选需要的核心分配策略。
-   - 鼠标右键点击任意“预设”按钮可将当前配置存入槽位并可重命名；鼠标左键点击即可快速读取预设。
-4. 后台运行：
-   - 建议在菜单栏“设置”中开启“开机自启动”和“静默启动”。
-   - 提示：如果您同时开启了“静默启动”和“隐藏托盘图标”，只需再次手动双击运行一次 `Off-CCD` 程序，即可强制呼出主界面。
+- **动态硬件拓扑识别：** 启动时调用 `GetLogicalProcessorInformationEx`，按共享 L3 缓存自动识别 CCD 分组、物理核心、SMT 线程对与多 Processor Group，不再硬编码核心数量或奇偶线程位置；单 CCD / Intel / 虚拟机自动回退为单组 `CCD0`。
+- **可视化核心矩阵与自定义掩码：** 支持按 CCD 卡片直观勾选单核（带描边标识系统核心 0，每组支持「全选 / 清空」且至少保留 1 个线程），并与可编辑十六进制掩码双向实时联动（支持 `group:0xMASK` 多组格式）。
+- **六档优先级调节：** 支持「保持默认 / Idle / 低于正常 / 正常 / 高于正常 / 高」六档优先级，兼顾旧版 `High` / `Low` 布尔键无损迁移。
+- **3 个 Afterburner 风格预设槽：** 左键快速载入预设，右键弹出菜单保存当前配置或重命名槽位。
+- **规则管理列表：** 内置搜索筛选、在线 PID 状态灯与规则摘要胶囊；单击选中，双击跳转编辑，支持「新建 / 删除 / 全部还原」。
+- **单实例无重启唤醒：** 通过命名互斥量 `Local\Off-CCD_SingleInstance` 与自定义消息唤醒已有窗口；即使同时开启「静默启动」与「隐藏托盘图标」，再次双击 `Off-CCD.exe` 也会直接唤出主界面，不会强杀重启后台进程。
+- **托盘菜单与低打扰监控：** 右下角托盘左键显隐主界面，右键支持暂停/恢复监控、打开配置目录、全部还原与退出。扫描间隔可在 `1 / 2 / 3 / 5 / 10s` 间调节，默认开启「仅偏差时写入」并通过 PID 创建时间防复用。
+- **中英双语热切换与主题跟随：** 支持 `中文 / English` 原地热切换（无需重启进程），以及「跟随系统 / 深色 / 浅色」三种主题模式（实时响应系统深浅色切换）。
+- **系统关键进程保护：** 内置不可变黑名单（`explorer.exe`、`dwm.exe`、`csrss.exe`、`smss.exe`、`winlogon.exe`、`services.exe`、`lsass.exe`），防止因 Windows 亲和性继承机制导致子进程异常受限。
+
+### 图标创意
+
+**I2 · 极简双 CCD 晶片**
+
+- **底座造型：** 采用石墨圆角方形底座（`#23252B`）配合极细浅色内描边，兼顾深色与浅色任务栏下的轮廓辨识度与对比度。
+- **左侧晶片（Off）：** 灰暗晶片叠加斜线，象征隔离并关闭跨 CCD 干扰，呼应项目名中的 **Off**。
+- **右侧晶片（Active）：** 翡翠绿晶片（`#34C759`）点缀核心格点，代表经过精准调度、持续活跃工作的目标 CCD。
+- **多尺寸适配：** `logo.ico` 内置 `16 / 24 / 32 / 48 / 64 / 256` 六帧 PNG 图标；在 `16 / 24 px` 小尺寸帧自动简化内部纹理并略微加粗描边，在任务栏与系统托盘下依然锐利清晰。
+
+### 下载使用与 v1 升级兼容性
+
+1. 从 Releases 下载 `Off-CCD.exe` 并放在独立目录运行（静态链接 CRT，零运行库依赖）。
+2. 双击启动时，应用通过 Manifest（`requireAdministrator`）自动请求管理员权限；通过计划任务自启时以 `/RL HIGHEST` 静默运行，无 UAC 弹窗。
+3. **v1 无缝升级：**
+   - 可直接复用原有同目录 `ProcessConfig.ini`（严格保留 **UTF-16 LE BOM** 读写，兼容历史 UTF-8 文件并完整保留中文进程名与未知节），写入采用原子替换防损坏。
+   - 若旧版未设置 `Priority` 键，启动时自动按 `High=1 → High`、`Low=1 → BelowNormal`、其余 `→ Inherit` 迁移，写回时同时保留旧键兼容。
+   - 直接复用原有开机自启计划任务名 `Off-CCD_AutoStart`（`/AutoStart` 参数忽略大小写）。
+   - 旧版 AutoHotkey v2 最终代码已归档至 Git 标签 `v1-ahk-final`，可随时回溯。
 
 ### 卸载与还原
-本程序为纯净绿色软件，对 CPU 核心的修改仅在内存中即时生效。如需彻底卸载：
-1. 在程序的“设置”菜单中，**取消勾选“开机自启动”**（这会自动清除系统的计划任务）。
-2. 在“设置”菜单中点击“退出”彻底关闭程序。
-3. **重启电脑**（重启后，所有被修改过核心的程序都会自动恢复为 Windows 默认的全核心调度，不留任何后遗症）。
-   - *（可选）如果您不想重启电脑，也可以右键使用 PowerShell 运行项目中提供的 `Reset-Affinity.ps1` 脚本，即可一键强制将所有运行中的程序恢复为全核心默认状态。*
-4. 删除存放目录下的 `Off-CCD.exe` 和 `ProcessConfig.ini` 文件即可。
+
+Off-CCD 对 CPU 亲和性与优先级的修改仅在内存中即时生效，不会改动系统内核或注册表策略。如需彻底卸载：
+
+1. 打开右上角设置菜单，取消勾选「开机自启动」（自动清理计划任务 `Off-CCD_AutoStart`）。
+2. 在托盘或设置中点击「全部还原」（将所有运行中进程恢复为全核心与 Normal 优先级，跳过受保护与关键系统进程）。
+   - 如需离线应急还原，也可使用右键菜单以 PowerShell 运行仓库附带的 [Reset-Affinity.ps1](./Reset-Affinity.ps1)。
+3. 在托盘菜单点击「退出」，随后删除 `Off-CCD.exe` 与同目录 `ProcessConfig.ini` 即可。
+
+### 本地构建与测试
+
+环境要求：Windows、Rust 工具链（`x86_64-pc-windows-msvc`）与 Visual Studio C++ Build Tools。
+
+```powershell
+# 运行单元测试（调试二进制不含 requireAdministrator，可直接以普通权限运行）
+cargo test --locked --target x86_64-pc-windows-msvc
+
+# 构建 Release 单文件（内嵌 6 帧 logo.ico 与 UAC Manifest，静态链接 CRT）
+cargo build --release --locked --target x86_64-pc-windows-msvc
+
+# 如需重新生成 I2 图标（logo.ico）
+powershell -ExecutionPolicy Bypass -File scripts/gen-icon.ps1
+```
+
+### 致谢与许可证
+
+本项目 v1 原型由 Google Gemini 协作编写，v2 由 Rust + 原生 Win32 彻底重构并持续迭代。
+
+项目采用 [MIT License](./LICENSE) 开源。
 
 ---
 
 ## English Description
 
-Off-CCD (OCCD) is a lightweight CPU affinity and priority manager built with AutoHotkey v2. It is optimized for performance enthusiasts, featuring specialized logic for AMD multi-CCD architectures.
+Off-CCD (OCCD) v2 is a lightweight Windows CPU affinity and priority manager built for performance enthusiasts and workstation users. Rewritten in **Rust + native Win32**, it binds target processes to specific CCDs, toggles SMT, and tunes process priorities to reduce cross-CCD latency and scheduling jitter.
 
-### Why OCCD?
-Compared to the resource-heavy Process Lasso, OCCD offers:
-- Ultra-Low Overhead: ~1MB executable, minimal RAM usage, no unnecessary background services.
-- Faster Interaction: No complex rules required. The input box supports prefix matching to identify running processes instantly.
-- Hardware Optimized: Tailored for AMD CPUs. Bind tasks to CCD1 (e.g., Cores 8-15 on 16-thread CPUs) with one click to eliminate cross-CCD latency.
+### What's New in v2
+
+- **Native Architecture:** Built with Rust, native Win32, Direct2D, and DirectWrite. Supports Windows 11 DWM rounded corners, Mica backdrop, and Light/Dark/System themes, falling back cleanly to solid S2 neutral colors on Windows 10.
+- **Zero WMI Polling:** Replaces v1's per-rule `Win32_Process` WMI queries with a single `CreateToolhelp32Snapshot` pass per interval and O(1) in-memory rule lookup.
+- **Leak-Free RAII Guards:** Wraps OS handles, GDI objects, menus, icons, mutexes, and COM initialization in RAII guards (`OwnedHandle`, `OwnedIcon`, `OwnedMenu`, `OwnedBrush`, `OwnedFont`, `OwnedMutex`, `ComGuard`).
+- **Compact Minimal UI:** Implements the compact vertical Plan D layout with the S2 neutral minimal aesthetic across three views: Editor, Saved Rules, and Core Matrix.
+- **Zero Runtime Dependencies:** Statically links the MSVC CRT (`+crt-static`) into a single portable executable.
+
+### v1 vs. v2 Performance Comparison
+
+Baseline hardware: AMD Ryzen 9 8940HX (16C/32T), measured with 25 and 44 rules. Final v2 benchmark measurements will be filled in after Task 11 profiling.
+
+| Metric | v1 (AutoHotkey v2) | v2 (Rust + Native Win32) |
+| :--- | :--- | :--- |
+| Polling Mechanism | N+1 `Win32_Process` WMI queries every 3s | Single `Toolhelp32Snapshot` pass (zero WMI) |
+| CPU Usage (44 rules, 1 core) | ~103.1% (`WmiPrvSE.exe` 90.1% + `Winmgmt` 9.4% + `Off-CCD.exe` 3.6%) | Target `< 0.1%` (TBD in Task 11) |
+| CPU Usage (25 rules, 1 core) | ~57.8% | Target `< 0.1%` (TBD in Task 11) |
+| Resident Working Set | — | Target 2–6 MB (TBD in Task 11) |
+| Release Executable Size | ~1 MB | Target `< 1.5 MB` (TBD in Task 11) |
 
 ### Key Features
-- Smart Recognition: Real-time detection of running processes. Filters as you type and restores saved policies upon selection.
-- Full Automation: Handles multi-instance programs (e.g., all child processes of QQ or Chrome) via WMI scanning every 3 seconds.
-- Custom Presets (Afterburner Style):
-  - 3 customizable slots. Left-click to load, Right-click to save or rename.
-- System Process Protection: Prevents modifying core affinity for critical processes (like explorer.exe) to avoid unwanted inheritance to all child programs.
-- True Silent Auto-Start: Uses Task Scheduler to auto-run on boot with highest privileges, bypassing UAC prompts entirely.
 
-### Instructions
-1. Download: Get the latest Off-CCD.exe from the Releases page.
-2. Auto-Elevation: Double-click to run. It will automatically request administrator privileges needed to modify process affinities.
-3. Configure Processes:
-   - Start typing in the "Target Process" box; the list will automatically filter running processes.
-   - Select your target, check the desired affinity options.
-   - Right-click any Preset button to save your configuration to that slot, or Left-click to load a saved preset.
-4. Background Operation:
-   - Enable "Start on Boot" and "Silent Start" in the Settings menu for fully automatic background operation.
-   - Tip: If you enable "Silent Start" and "Hide Tray Icon" simultaneously, simply double-click the `Off-CCD` program again to force the interface to show.
+- **Dynamic Topology Detection:** Uses `GetLogicalProcessorInformationEx` to discover L3/CCD groups, physical cores, SMT sibling pairs, and multiple processor groups without hardcoded thread counts or even/odd assumptions. Single-CCD, Intel, and VM environments fall back cleanly to `CCD0`.
+- **Interactive Core Matrix & Hex Masks:** Toggle individual threads per CCD card (Core 0 is outlined; each group offers All/Clear while keeping at least 1 thread active), synced bidirectionally with an editable hex mask (`group:0xMASK` supported).
+- **Six Priority Levels:** Supports `Inherit / Idle / Below Normal / Normal / Above Normal / High` with seamless migration from legacy `High`/`Low` flags.
+- **3 Afterburner-Style Presets:** Left-click to load a preset; right-click to save current flags or rename the slot.
+- **Saved Rules Manager:** Real-time search, live PID status indicator, compact rule summary badges, double-click to edit, plus New, Delete, and Reset All actions.
+- **Single-Instance Wake-Up:** Uses `Local\Off-CCD_SingleInstance` and a custom registered window message to restore the running window. Double-clicking `Off-CCD.exe` restores the UI even when both Silent Start and Hide Tray Icon are enabled, without killing or restarting the background monitor.
+- **Tray Controls & Configurable Scanning:** Left-click the tray icon to toggle window visibility; right-click to pause/resume, open the config folder, reset all processes, or exit. Supports `1 / 2 / 3 / 5 / 10s` intervals and `Write on Diff Only` (with process creation-time verification to avoid PID reuse bugs).
+- **Live Bilingual UI & System Theme:** Switch between Chinese and English in place without restarting, and follow Windows Light/Dark mode dynamically.
+- **System Process Protection:** Immutable blocklist (`explorer.exe`, `dwm.exe`, `csrss.exe`, `smss.exe`, `winlogon.exe`, `services.exe`, `lsass.exe`) prevents accidental affinity inheritance across child processes.
+
+### Icon Concept
+
+**I2 · Minimal Dual-CCD Die**
+
+- **Base Silhouette:** A graphite rounded square (`#23252B`) with a fine light inner stroke maintains crisp contrast on both dark and light taskbars.
+- **Left Die (Off):** A dimmed die with a diagonal slash represents isolating and disabling cross-CCD interference — echoing the **Off** in Off-CCD.
+- **Right Die (Active):** An emerald green die (`#34C759`) with subtle core tiles represents the active, precisely scheduled target CCD.
+- **Multi-Size Precision:** `logo.ico` embeds 6 PNG frames (`16 / 24 / 32 / 48 / 64 / 256 px`), simplifying internal details and slightly thickening the border at `16 / 24 px` so the tray icon stays sharp.
+
+### Usage & v1 Upgrade Compatibility
+
+1. Download `Off-CCD.exe` from Releases and place it in a dedicated folder (statically linked CRT, no runtime installers required).
+2. Double-click to run; the embedded `requireAdministrator` manifest handles UAC elevation, while scheduled autostart launches silently with `/RL HIGHEST`.
+3. **Seamless v1 Upgrade:**
+   - Directly reads and writes `ProcessConfig.ini` alongside the executable in **UTF-16 LE BOM** (also accepts legacy UTF-8 files), preserving non-ASCII process names and unknown sections via atomic replacement.
+   - Migrates legacy rules without a `Priority` key (`High=1 → High`, `Low=1 → BelowNormal`, otherwise `Inherit`) while keeping `High`/`Low` keys synchronized on save.
+   - Reuses the existing `Off-CCD_AutoStart` Task Scheduler entry (case-insensitive `/AutoStart` argument).
+   - The final AutoHotkey v2 version is preserved under the `v1-ahk-final` Git tag.
 
 ### Uninstallation & Reset
-This is a portable application. CPU affinity changes are temporary and exist only in memory. To completely remove the app and revert all changes:
-1. Open the app, go to the "Settings" menu, and **uncheck "Start on Boot"** (this automatically removes the Scheduled Task).
-2. Click "Exit" in the "Settings" menu to completely close the program.
-3. **Restart your computer** (rebooting clears the memory and resets all CPU affinities back to Windows defaults).
-   - *(Optional) If you don't want to restart your computer, you can right-click and "Run with PowerShell" the included `Reset-Affinity.ps1` script to instantly reset all running programs to their default state.*
-4. Delete the `Off-CCD.exe` executable and the generated `ProcessConfig.ini` configuration file.
 
----
+All affinity and priority changes live only in memory. To remove Off-CCD cleanly:
 
-## License
-MIT License
+1. Open the Settings menu and uncheck **Start on Boot** (removes the `Off-CCD_AutoStart` scheduled task).
+2. Click **Reset All** from the tray or Rules view to restore running processes to full affinity and Normal priority (skipping protected/critical system processes).
+   - As an offline fallback, you can also run [Reset-Affinity.ps1](./Reset-Affinity.ps1) with PowerShell.
+3. Click **Exit** in the tray menu, then delete `Off-CCD.exe` and `ProcessConfig.ini`.
+
+### Build & Test Locally
+
+Requirements: Windows, Rust (`x86_64-pc-windows-msvc`), and Visual Studio C++ Build Tools.
+
+```powershell
+# Run unit tests (debug test binaries omit requireAdministrator and run unelevated)
+cargo test --locked --target x86_64-pc-windows-msvc
+
+# Build release executable (embeds 6-frame logo.ico, UAC manifest, static CRT)
+cargo build --release --locked --target x86_64-pc-windows-msvc
+
+# Regenerate the I2 icon (logo.ico)
+powershell -ExecutionPolicy Bypass -File scripts/gen-icon.ps1
+```
+
+### Credits & License
+
+The original v1 prototype was developed with the assistance of Google Gemini; v2 is a full Rust + native Win32 rewrite.
+
+Licensed under the [MIT License](./LICENSE).
