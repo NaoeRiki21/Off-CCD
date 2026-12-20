@@ -140,6 +140,10 @@ impl TrayIcon {
         self.taskbar_created_msg
     }
 
+    pub fn is_taskbar_created(&self, msg: u32) -> bool {
+        self.taskbar_created_msg != 0 && msg == self.taskbar_created_msg
+    }
+
     pub fn set_visible(&mut self, visible: bool) {
         self.visible = visible;
         if visible {
@@ -166,6 +170,7 @@ impl TrayIcon {
 
     /// Re-adds the tray icon in response to the `TaskbarCreated` message after Explorer restarts.
     pub fn recreate(&mut self) {
+        self.delete_icon();
         self.added = false;
         if self.visible {
             self.add_icon();
@@ -257,6 +262,11 @@ impl TrayIcon {
     }
 
     fn build_nid(&self, flags: NOTIFY_ICON_DATA_FLAGS) -> NOTIFYICONDATAW {
+        let sz_tip = if flags.contains(NIF_TIP) {
+            encode_tip(&self.tooltip)
+        } else {
+            [0u16; TIP_BUF_LEN]
+        };
         NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
             hWnd: self.hwnd,
@@ -264,7 +274,7 @@ impl TrayIcon {
             uFlags: flags,
             uCallbackMessage: WM_APP_TRAY,
             hIcon: self.active_hicon(),
-            szTip: encode_tip(&self.tooltip),
+            szTip: sz_tip,
             ..Default::default()
         }
     }
@@ -274,7 +284,9 @@ impl TrayIcon {
             return;
         }
         let nid = self.build_nid(NIF_MESSAGE | NIF_ICON | NIF_TIP);
-        self.added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool();
+        let added = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) }.as_bool()
+            || unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool();
+        self.added = added;
     }
 
     fn delete_icon(&mut self) {
@@ -372,5 +384,47 @@ mod tests {
         assert_eq!(TrayIcon::handle_menu_command(1000), None);
         assert_eq!(TrayIcon::handle_menu_command(1006), None);
         assert_eq!(TrayIcon::handle_menu_command(u32::MAX), None);
+    }
+
+    #[test]
+    fn is_taskbar_created_guards_zero_message() {
+        let make = |msg| TrayIcon {
+            hwnd: HWND::default(),
+            icon: None,
+            fallback_icon: HICON::default(),
+            added: false,
+            visible: false,
+            tooltip: String::new(),
+            taskbar_created_msg: msg,
+        };
+
+        let failed_reg = make(0);
+        assert!(!failed_reg.is_taskbar_created(0));
+        assert!(!failed_reg.is_taskbar_created(WM_NULL));
+        assert!(!failed_reg.is_taskbar_created(0xC123));
+
+        let valid = make(0xC123);
+        assert!(!valid.is_taskbar_created(0));
+        assert!(!valid.is_taskbar_created(0xC124));
+        assert!(valid.is_taskbar_created(0xC123));
+    }
+
+    #[test]
+    fn build_nid_only_encodes_tip_when_nif_tip_flag_set() {
+        let tray = TrayIcon {
+            hwnd: HWND::default(),
+            icon: None,
+            fallback_icon: HICON::default(),
+            added: false,
+            visible: false,
+            tooltip: "Off-CCD Tooltip".to_string(),
+            taskbar_created_msg: 0,
+        };
+
+        let without_tip = tray.build_nid(NOTIFY_ICON_DATA_FLAGS(0));
+        assert!(without_tip.szTip.iter().all(|&u| u == 0));
+
+        let with_tip = tray.build_nid(NIF_TIP);
+        assert_eq!(tip_to_string(&with_tip.szTip), "Off-CCD Tooltip");
     }
 }
