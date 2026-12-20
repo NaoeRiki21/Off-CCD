@@ -812,7 +812,19 @@ impl Renderer {
         draw_line(&rt, 0.0, foot_top, cw, foot_top, &brushes.divider, 1.0);
 
         let foot_left = if state.view == ViewKind::Matrix {
-            s.matrix_hint_c0.to_string()
+            if let Some(HitAction::MatrixCore(slot_idx)) = state.hover_action {
+                if let Some(slot) = state.topology.slots.get(slot_idx) {
+                    let smt = if slot.is_smt_sibling { " (SMT)" } else { "" };
+                    format!(
+                        "G{} · CCD{} · Core {} · T{}{}",
+                        slot.group, slot.ccd_id, slot.core_id, slot.index, smt
+                    )
+                } else {
+                    s.matrix_hint_c0.to_string()
+                }
+            } else {
+                s.matrix_hint_c0.to_string()
+            }
         } else {
             let scan = s
                 .scan_fmt

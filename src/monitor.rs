@@ -586,6 +586,7 @@ impl MonitorController {
         self.shared.1.notify_all();
     }
 
+    #[cfg(test)]
     pub fn set_paused(&self, paused: bool) {
         let mut state = lock_shared(&self.shared);
         state.paused = paused;

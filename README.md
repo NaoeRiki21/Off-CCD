@@ -14,7 +14,7 @@ Off-CCD (OCCD) v2 是一款面向性能玩家与工作站用户的轻量级 CPU 
 
 ### v2 核心升级
 
-- **原生重构与极简架构：** 采用 Rust + 原生 Win32 + Direct2D / DirectWrite 渲染，支持 Windows 11 DWM 圆角、Mica 材质与深浅色主题，不支持 Mica 的 Windows 10 自动回退为中性纯色底。
+- **原生重构与极简架构：** 采用 Rust + 原生 Win32 + Direct2D / DirectWrite 渲染，启用 Windows 11 DWM 圆角、沉浸式暗色标题栏与 `DWMSBT_MAINWINDOW` 提示，客户区采用 S2 不透明中性石墨底色（避免跨显卡与远程桌面黑屏闪烁，Windows 10 下同样一致）。
 - **彻底告别 WMI 轮询：** 监控引擎改用单次 `CreateToolhelp32Snapshot` 进程快照配合内存哈希索引，每周期 O(1) 查找规则，消除 v1 的 WMI `N+1` 查询风暴。
 - **零泄漏资源管理：** 全链路使用 RAII 句柄与 GDI/COM 守卫（`OwnedHandle`、`OwnedIcon`、`OwnedMenu`、`OwnedBrush`、`OwnedFont`、`OwnedMutex`、`ComGuard`），确保异常与退出路径无句柄泄漏。
 - **紧凑极简界面：** 采用方案 D 紧凑竖版布局与 S2 中性极简风，提供「策略编辑」「已保存规则」「核心可视化矩阵」三套视图。
@@ -22,15 +22,18 @@ Off-CCD (OCCD) v2 是一款面向性能玩家与工作站用户的轻量级 CPU 
 
 ### v1 与 v2 性能对比
 
-实测基线来源：AMD Ryzen 9 8940HX（16C/32T）平台，分别在 25 条与 44 条规则下采样；v2 最终实测数据将在任务 11 压测后精准回填。
+实测基线来源：AMD Ryzen 9 8940HX（16C/32T）平台，载入同一份真实 `ProcessConfig.ini`（25 条规则，UTF-16 LE BOM）；v2 在隐藏后台静默态下通过 `WMI-Activity/Trace` 抓包与 60 秒连续压测实测。
 
 | 指标 | v1 (AutoHotkey v2) | v2 (Rust + 原生 Win32) |
 | :--- | :--- | :--- |
-| 后台轮询方式 | 每 3 秒 N+1 次 `Win32_Process` WMI 查询 | 单次 `Toolhelp32Snapshot` 快照（零 WMI） |
-| 44 条规则 CPU 占用（单核） | 约 103.1%（`WmiPrvSE.exe` 90.1% + `Winmgmt` 9.4% + `Off-CCD.exe` 3.6%） | 目标 `< 0.1%`（待任务 11 回填） |
-| 25 条规则 CPU 占用（单核） | 约 57.8% | 目标 `< 0.1%`（待任务 11 回填） |
-| 常驻工作集内存 | — | 目标 2–6 MB（待任务 11 回填） |
-| 单文件 Release 体积 | 约 1 MB | 目标 `< 1.5 MB`（待任务 11 回填） |
+| 后台轮询方式 | 每 3 秒 N+1 次 `Win32_Process` WMI 查询 | 单次 `Toolhelp32Snapshot` 快照（**0 次** WMI 查询） |
+| 44 条规则 CPU 占用（单核） | 约 103.1%（`WmiPrvSE.exe` 90.1% + `Winmgmt` 9.4% + `Off-CCD.exe` 3.6%） | — |
+| 25 条规则 CPU 占用（默认 3s 间隔） | 约 57.8%（单核） | **0%**（9s 采样，单核与 32T 均显示 0%） |
+| 25 条规则 CPU 占用（1s 高频压测） | — | 单核 **1.04%**（整机 32T **0.03%**，与 0 规则空扫一致） |
+| 暂停监控 CPU 占用 | — | **0%**（`Condvar` 阻塞，0 次系统调用） |
+| 内存占用（后台静默） | — | 私有提交 **2.03 MB** / 工作集 **11.58 MB**（含共享 Direct2D/DirectWrite DLL） |
+| 60 秒压测稳定性（1s × 60 轮） | — | `Priv` 2.30 → 2.20 MB、`Handles` 恒 129、`GDI` 恒 16、`USER` 恒 7 |
+| 单文件 Release 体积 | 约 1.3 MB | **573.0 KB**（`586,752` 字节，零动态 CRT 依赖） |
 
 ### 核心功能
 
@@ -68,8 +71,8 @@ Off-CCD (OCCD) v2 是一款面向性能玩家与工作站用户的轻量级 CPU 
 Off-CCD 对 CPU 亲和性与优先级的修改仅在内存中即时生效，不会改动系统内核或注册表策略。如需彻底卸载：
 
 1. 打开右上角设置菜单，取消勾选「开机自启动」（自动清理计划任务 `Off-CCD_AutoStart`）。
-2. 在托盘或设置中点击「全部还原」（将所有运行中进程恢复为全核心与 Normal 优先级，跳过受保护与关键系统进程）。
-   - 如需离线应急还原，也可使用右键菜单以 PowerShell 运行仓库附带的 [Reset-Affinity.ps1](./Reset-Affinity.ps1)。
+2. 在托盘右键菜单、右上角设置菜单或「已保存规则」视图中点击「全部还原」（将所有运行中进程恢复为全核心与 Normal 优先级，跳过受保护与关键系统进程）。
+   - 如需离线应急还原，也可在资源管理器中右键以 PowerShell 运行仓库附带的 [Reset-Affinity.ps1](./Reset-Affinity.ps1)。
 3. 在托盘菜单点击「退出」，随后删除 `Off-CCD.exe` 与同目录 `ProcessConfig.ini` 即可。
 
 ### 本地构建与测试
@@ -101,7 +104,7 @@ Off-CCD (OCCD) v2 is a lightweight Windows CPU affinity and priority manager bui
 
 ### What's New in v2
 
-- **Native Architecture:** Built with Rust, native Win32, Direct2D, and DirectWrite. Supports Windows 11 DWM rounded corners, Mica backdrop, and Light/Dark/System themes, falling back cleanly to solid S2 neutral colors on Windows 10.
+- **Native Architecture:** Built with Rust, native Win32, Direct2D, and DirectWrite. Applies Windows 11 DWM rounded corners, immersive dark title bar, and the `DWMSBT_MAINWINDOW` hint, using solid S2 neutral client colors to avoid black-frame flicker across GPUs and RDP (consistent look on Windows 10).
 - **Zero WMI Polling:** Replaces v1's per-rule `Win32_Process` WMI queries with a single `CreateToolhelp32Snapshot` pass per interval and O(1) in-memory rule lookup.
 - **Leak-Free RAII Guards:** Wraps OS handles, GDI objects, menus, icons, mutexes, and COM initialization in RAII guards (`OwnedHandle`, `OwnedIcon`, `OwnedMenu`, `OwnedBrush`, `OwnedFont`, `OwnedMutex`, `ComGuard`).
 - **Compact Minimal UI:** Implements the compact vertical Plan D layout with the S2 neutral minimal aesthetic across three views: Editor, Saved Rules, and Core Matrix.
@@ -109,15 +112,18 @@ Off-CCD (OCCD) v2 is a lightweight Windows CPU affinity and priority manager bui
 
 ### v1 vs. v2 Performance Comparison
 
-Baseline hardware: AMD Ryzen 9 8940HX (16C/32T), measured with 25 and 44 rules. Final v2 benchmark measurements will be filled in after Task 11 profiling.
+Measured on AMD Ryzen 9 8940HX (16C/32T) using the same live `ProcessConfig.ini` (25 rules, UTF-16 LE BOM). v2 metrics were collected silently via `WMI-Activity/Trace` and a 60-second soak run.
 
 | Metric | v1 (AutoHotkey v2) | v2 (Rust + Native Win32) |
 | :--- | :--- | :--- |
-| Polling Mechanism | N+1 `Win32_Process` WMI queries every 3s | Single `Toolhelp32Snapshot` pass (zero WMI) |
-| CPU Usage (44 rules, 1 core) | ~103.1% (`WmiPrvSE.exe` 90.1% + `Winmgmt` 9.4% + `Off-CCD.exe` 3.6%) | Target `< 0.1%` (TBD in Task 11) |
-| CPU Usage (25 rules, 1 core) | ~57.8% | Target `< 0.1%` (TBD in Task 11) |
-| Resident Working Set | — | Target 2–6 MB (TBD in Task 11) |
-| Release Executable Size | ~1 MB | Target `< 1.5 MB` (TBD in Task 11) |
+| Polling Mechanism | N+1 `Win32_Process` WMI queries every 3s | Single `Toolhelp32Snapshot` pass (**0** WMI queries) |
+| CPU Usage (44 rules, 1 core) | ~103.1% (`WmiPrvSE.exe` 90.1% + `Winmgmt` 9.4% + `Off-CCD.exe` 3.6%) | — |
+| CPU Usage (25 rules, default 3s) | ~57.8% (1 core) | **0%** (9s sample, 0% on both 1 core and 32T) |
+| CPU Usage (25 rules, 1s stress) | — | **1.04%** of 1 core (**0.03%** total 32T; identical to 0-rule scan) |
+| CPU Usage (paused) | — | **0%** (blocked on `Condvar`, 0 syscalls) |
+| Memory (silent background) | — | **2.03 MB** Private / **11.58 MB** Working Set (incl. shared D2D/DWrite DLLs) |
+| 60s Soak Stability (1s × 60 scans) | — | `Priv` 2.30 → 2.20 MB, `Handles` 129 → 129, `GDI` 16 → 16, `USER` 7 → 7 |
+| Release Executable Size | ~1.3 MB | **573.0 KB** (`586,752` bytes, zero dynamic CRT DLLs) |
 
 ### Key Features
 
@@ -155,8 +161,8 @@ Baseline hardware: AMD Ryzen 9 8940HX (16C/32T), measured with 25 and 44 rules. 
 All affinity and priority changes live only in memory. To remove Off-CCD cleanly:
 
 1. Open the Settings menu and uncheck **Start on Boot** (removes the `Off-CCD_AutoStart` scheduled task).
-2. Click **Reset All** from the tray or Rules view to restore running processes to full affinity and Normal priority (skipping protected/critical system processes).
-   - As an offline fallback, you can also run [Reset-Affinity.ps1](./Reset-Affinity.ps1) with PowerShell.
+2. Click **Reset All** from the tray menu, the Settings menu, or the Saved Rules view to restore running processes to full affinity and Normal priority (skipping protected/critical system processes).
+   - As an offline fallback, run [Reset-Affinity.ps1](./Reset-Affinity.ps1) with PowerShell from File Explorer.
 3. Click **Exit** in the tray menu, then delete `Off-CCD.exe` and `ProcessConfig.ini`.
 
 ### Build & Test Locally

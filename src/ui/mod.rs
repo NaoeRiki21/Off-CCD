@@ -9,7 +9,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, S_FALSE, S_OK, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, EndPaint, InvalidateRect, ScreenToClient, SetBkColor,
     SetTextColor, HDC, PAINTSTRUCT,
@@ -32,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
     SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE,
     WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
     WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
     WS_OVERLAPPED, WS_SYSMENU,
@@ -225,14 +227,9 @@ impl AppContext {
         let prev_hide_tray = self.config.global.hide_tray;
         let prev_theme = self.config.global.theme;
         let prev_lang = self.config.global.language;
-        let prev_paused = self.config.global.paused;
 
         self.config = next;
         self.monitor.update_config(&self.config);
-
-        if self.config.global.paused != prev_paused {
-            self.monitor.set_paused(self.config.global.paused);
-        }
 
         if self.config.global.hide_tray != prev_hide_tray {
             if let Some(tray) = self.tray.as_mut() {
@@ -1344,7 +1341,7 @@ unsafe extern "system" fn main_wndproc(
         WM_APP_TRAY => {
             let event = (lparam.0 as u32) & 0xFFFF;
             match event {
-                WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
+                WM_LBUTTONUP => {
                     run_deferred_action(cell, hwnd, DeferredUiAction::ToggleTrayVisibilityWindow);
                 }
                 WM_RBUTTONUP | WM_CONTEXTMENU => {
@@ -1449,7 +1446,7 @@ pub fn run_app(
     start_hidden: bool,
 ) -> Result<(), String> {
     let com_hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-    let _com_guard = ComGuard(com_hr.is_ok());
+    let _com_guard = ComGuard(com_hr == S_OK || com_hr == S_FALSE);
 
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None) }
         .map_err(|e| format!("GetModuleHandleW failed: {e}"))?
