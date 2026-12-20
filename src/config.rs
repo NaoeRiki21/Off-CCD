@@ -235,11 +235,11 @@ fn parse_lang(val: &str) -> Option<Lang> {
     }
 }
 
-fn parse_interval(val: &str) -> u32 {
-    match val.trim().parse::<u32>() {
-        Ok(v) if ALLOWED_INTERVALS.contains(&v) => v,
-        _ => 3,
-    }
+fn parse_interval(val: &str) -> Option<u32> {
+    val.trim()
+        .parse::<u32>()
+        .ok()
+        .filter(|v| ALLOWED_INTERVALS.contains(v))
 }
 
 fn bool_digit(v: bool) -> &'static str {
@@ -381,6 +381,30 @@ fn is_exe_section(name: &str) -> bool {
     b.len() >= 4 && b[b.len() - 4..].eq_ignore_ascii_case(b".exe")
 }
 
+fn has_invalid_rule_chars(s: &str) -> bool {
+    s.chars().any(|c| c.is_control() || c == '[' || c == ']')
+}
+
+fn validate_rule_name(name: &str) -> Result<&str, &'static str> {
+    if has_invalid_rule_chars(name) {
+        return Err("process name contains invalid characters");
+    }
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err("process name cannot be empty");
+    }
+    if is_reserved_section(trimmed) {
+        return Err("reserved INI section name");
+    }
+    if !is_exe_section(trimmed) {
+        return Err("process name must end with .exe");
+    }
+    if is_blocked_process(trimmed) {
+        return Err("process is in system safety blocklist");
+    }
+    Ok(trimmed)
+}
+
 pub fn parse_ini(text: &str) -> Config {
     let text = text.strip_prefix('\u{FEFF}').unwrap_or(text);
     let mut cfg = Config::default();
@@ -412,7 +436,7 @@ pub fn parse_ini(text: &str) -> Config {
                     cfg.sanitized_removed.push(name.to_string());
                 }
                 section = CurrentSection::Ignored;
-            } else if !is_exe_section(name) {
+            } else if !is_exe_section(name) || has_invalid_rule_chars(name) {
                 let idx = cfg.unknown_sections.len();
                 cfg.unknown_sections.push(UnknownSection {
                     header: name.to_string(),
@@ -485,7 +509,9 @@ pub fn parse_ini(text: &str) -> Config {
                         cfg.global.language = lang;
                     }
                 } else if key.eq_ignore_ascii_case("IntervalSec") {
-                    cfg.global.interval_sec = parse_interval(val);
+                    if let Some(sec) = parse_interval(val) {
+                        cfg.global.interval_sec = sec;
+                    }
                 } else if key.eq_ignore_ascii_case("SkipUnchanged") {
                     if let Some(b) = parse_bool(val) {
                         cfg.global.skip_unchanged = b;
@@ -614,10 +640,9 @@ impl Config {
         let mut deduped: Vec<&ProcessRule> = Vec::with_capacity(self.rules.len());
         let mut positions: BTreeMap<String, usize> = BTreeMap::new();
         for rule in &self.rules {
-            let trimmed = rule.name.trim();
-            if trimmed.is_empty() || is_reserved_section(trimmed) || is_blocked_process(trimmed) {
+            let Ok(trimmed) = validate_rule_name(&rule.name) else {
                 continue;
-            }
+            };
             let key = trimmed.to_ascii_lowercase();
             if let Some(&pos) = positions.get(&key) {
                 deduped[pos] = rule;
@@ -651,16 +676,7 @@ impl Config {
     }
 
     pub fn upsert_rule(&mut self, name: &str, flags: RuleFlags) -> Result<(), &'static str> {
-        let trimmed = name.trim();
-        if trimmed.is_empty() {
-            return Err("process name cannot be empty");
-        }
-        if is_reserved_section(trimmed) {
-            return Err("reserved INI section name");
-        }
-        if is_blocked_process(trimmed) {
-            return Err("process is in system safety blocklist");
-        }
+        let trimmed = validate_rule_name(name)?;
         if let Some(existing) = self
             .rules
             .iter_mut()
@@ -712,15 +728,17 @@ pub fn save_atomic(path: &Path, cfg: &Config) -> std::io::Result<()> {
     let tmp = path.with_file_name(tmp_name);
 
     let bytes = encode_ini_utf16le_bom(&cfg.serialize_ini());
+    let mut created = false;
     let res = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
+        created = true;
         file.write_all(&bytes)?;
         file.sync_all()?;
         drop(file);
         std::fs::rename(&tmp, path)?;
         Ok(())
     })();
-    if res.is_err() {
+    if res.is_err() && created {
         let _ = std::fs::remove_file(&tmp);
     }
     res
@@ -1077,6 +1095,9 @@ Alpha=Beta
                 "expected fallback 3 for IntervalSec={invalid}"
             );
         }
+
+        let keep_previous = parse_ini("[Global]\nIntervalSec=5\nIntervalSec=7\n");
+        assert_eq!(keep_previous.global.interval_sec, 5);
     }
 
     #[test]
@@ -1185,5 +1206,103 @@ CustomMask=
         );
         let app3 = cfg.find_rule("app3.exe").unwrap();
         assert!(app3.flags.custom_mask.is_none());
+    }
+
+    #[test]
+    fn upsert_rule_and_serialize_reject_invalid_names() {
+        let mut cfg = Config::default();
+        for bad in [
+            "explorer",
+            "mygame",
+            "Global",
+            "Presets",
+            "bad[1].exe",
+            "bad].exe",
+            "bad\r.exe",
+            "bad\n.exe",
+            "game.exe\r",
+            "game.exe\n",
+            "bad\0.exe",
+            "\tgame.exe",
+        ] {
+            assert!(
+                cfg.upsert_rule(bad, RuleFlags::default()).is_err(),
+                "expected upsert_rule to reject {bad:?}"
+            );
+        }
+
+        cfg.upsert_rule("  Valid Game.exe  ", RuleFlags { ccd1: true, ..Default::default() })
+            .expect("accept trimmed .exe rule");
+        // Directly injected invalid rules must also be skipped on serialize.
+        cfg.rules.push(ProcessRule {
+            name: "injected_no_ext".to_string(),
+            flags: RuleFlags::default(),
+        });
+        cfg.rules.push(ProcessRule {
+            name: "bad].exe".to_string(),
+            flags: RuleFlags::default(),
+        });
+
+        let out = cfg.serialize_ini();
+        assert!(!out.contains("[injected_no_ext]"));
+        assert!(!out.contains("[bad].exe]"));
+
+        let reloaded = parse_ini(&out);
+        assert_eq!(reloaded.rules.len(), 1);
+        assert_eq!(reloaded.rules[0].name, "Valid Game.exe");
+        assert!(reloaded.rules[0].flags.ccd1);
+        assert!(reloaded.unknown_sections.is_empty());
+    }
+
+    #[test]
+    fn save_atomic_and_load_error_paths() {
+        // Empty path fails with InvalidInput.
+        let err = save_atomic(Path::new(""), &Config::default())
+            .expect_err("empty path must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+        let dir = TempDirGuard::new("io_errors");
+
+        // Loading a directory path is a non-NotFound error and must return Err.
+        assert!(load_from_path(dir.path()).is_err());
+
+        // First write to nonexistent file succeeds without leaving .tmp.
+        let fresh_path = dir.path().join("fresh.ini");
+        let fresh_tmp = dir.path().join("fresh.ini.tmp");
+        let mut cfg = Config::default();
+        cfg.global.silent = true;
+        cfg.upsert_rule("first.exe", RuleFlags { ccd0: true, ..Default::default() })
+            .unwrap();
+        save_atomic(&fresh_path, &cfg).expect("first write should succeed");
+        assert!(!fresh_tmp.exists());
+        let reloaded = load_from_path(&fresh_path).expect("reload fresh file");
+        assert!(reloaded.global.silent);
+        assert!(reloaded.find_rule("first.exe").unwrap().flags.ccd0);
+
+        // Read-only target fails, preserves original bytes, and leaves no .tmp.
+        let ro_path = dir.path().join("readonly.ini");
+        let ro_tmp = dir.path().join("readonly.ini.tmp");
+        let original = b"original-sentinel";
+        std::fs::write(&ro_path, original).expect("write sentinel");
+        let mut perms = std::fs::metadata(&ro_path).expect("metadata").permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&ro_path, perms).expect("set readonly");
+
+        let ro_res = save_atomic(&ro_path, &cfg);
+        assert!(ro_res.is_err(), "save_atomic must fail on read-only target");
+        assert_eq!(std::fs::read(&ro_path).expect("read sentinel"), original);
+        assert!(!ro_tmp.exists(), ".tmp must be cleaned up after failure");
+
+        let mut perms = std::fs::metadata(&ro_path).expect("metadata").permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&ro_path, perms).expect("clear readonly for cleanup");
+
+        // Directory target fails, keeps directory intact, and leaves no .tmp.
+        let target_dir = dir.path().join("dir_target.ini");
+        let target_dir_tmp = dir.path().join("dir_target.ini.tmp");
+        std::fs::create_dir(&target_dir).expect("create target dir");
+        assert!(save_atomic(&target_dir, &cfg).is_err());
+        assert!(target_dir.is_dir());
+        assert!(!target_dir_tmp.exists());
     }
 }
