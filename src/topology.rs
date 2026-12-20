@@ -273,15 +273,9 @@ impl Topology {
 
     pub fn calculate_mask(&self, flags: &RuleFlags) -> GroupMask {
         if let Some(gm) = flags.custom_mask {
-            let valid = gm.mask & self.full_mask_for_group(gm.group);
-            return if valid != 0 {
-                GroupMask {
-                    group: gm.group,
-                    mask: valid,
-                }
-            } else {
-                self.first_valid_mask(gm.group)
-            };
+            return self
+                .intersect_custom_mask(gm)
+                .unwrap_or_else(|_| self.first_valid_mask(gm.group));
         }
 
         if flags.only_core0 {
@@ -292,24 +286,17 @@ impl Topology {
             };
         }
 
-        let (group, mut mask) = if flags.ccd0 && !flags.ccd1 {
-            if let Some(c0) = self.ccds.first() {
-                (c0.group, c0.mask)
-            } else {
-                let gm = self.default_group_mask();
-                (gm.group, gm.mask)
-            }
-        } else if flags.ccd1 && !flags.ccd0 {
-            if let Some(c1) = self.ccds.get(1) {
-                (c1.group, c1.mask)
-            } else {
-                let gm = self.default_group_mask();
-                (gm.group, gm.mask)
-            }
-        } else {
-            let gm = self.default_group_mask();
-            (gm.group, gm.mask)
+        let target_ccd = match (flags.ccd0, flags.ccd1) {
+            (true, false) => self.ccds.first(),
+            (false, true) => self.ccds.get(1),
+            _ => None,
         };
+        let (group, mut mask) = target_ccd
+            .map(|c| (c.group, c.mask))
+            .unwrap_or_else(|| {
+                let gm = self.default_group_mask();
+                (gm.group, gm.mask)
+            });
 
         if group == 0 {
             if flags.core0 {
@@ -480,12 +467,13 @@ fn for_each_processor_record(
     byte_len: usize,
     mut f: impl FnMut(LOGICAL_PROCESSOR_RELATIONSHIP, &[u8]),
 ) {
+    let byte_len = byte_len.min(std::mem::size_of_val(buf));
     let bytes =
         unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, byte_len) };
     let header_size = offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
     let mut offset = 0usize;
 
-    while offset + header_size <= bytes.len() {
+    while bytes.len() - offset >= header_size {
         let record_ptr = bytes.as_ptr();
         let rel = unsafe {
             ptr::read_unaligned(
@@ -537,14 +525,17 @@ fn query_l3_caches() -> Vec<Vec<(u16, u64)>> {
     let Some((buf, byte_len)) = query_processor_info_buffer(RelationCache) else {
         return Vec::new();
     };
+    parse_l3_caches_from_buffer(&buf, byte_len)
+}
 
+fn parse_l3_caches_from_buffer(buf: &[u64], byte_len: usize) -> Vec<Vec<(u16, u64)>> {
     let anon_off = offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
     let level_off = anon_off + offset_of!(CACHE_RELATIONSHIP, Level);
     let group_count_off = anon_off + offset_of!(CACHE_RELATIONSHIP, GroupCount);
     let masks_off = anon_off + offset_of!(CACHE_RELATIONSHIP, Anonymous);
 
     let mut caches: Vec<Vec<(u16, u64)>> = Vec::new();
-    for_each_processor_record(&buf, byte_len, |rel, record| {
+    for_each_processor_record(buf, byte_len, |rel, record| {
         if rel != RelationCache || record.len() < anon_off + size_of::<CACHE_RELATIONSHIP>() {
             return;
         }
@@ -565,11 +556,16 @@ fn query_l3_caches() -> Vec<Vec<(u16, u64)>> {
         caches.push(entries);
     });
 
-    caches.sort_by_key(|entries| {
-        entries
+    caches.sort_by(|a, b| {
+        let ka = a
             .first()
             .map(|&(group, mask)| (group, mask.trailing_zeros()))
-            .unwrap_or((u16::MAX, u32::MAX))
+            .unwrap_or((u16::MAX, u32::MAX));
+        let kb = b
+            .first()
+            .map(|&(group, mask)| (group, mask.trailing_zeros()))
+            .unwrap_or((u16::MAX, u32::MAX));
+        ka.cmp(&kb).then_with(|| a.cmp(b))
     });
     caches.dedup();
     caches
@@ -1191,5 +1187,277 @@ mod tests {
                 ccd.mask
             );
         }
+    }
+
+    #[test]
+    fn multi_group_over_64_threads_and_single_core_fallback() {
+        let mut slots = Vec::with_capacity(68);
+        // Group 0: 64 threads (includes bit 63), 32 physical cores, CCD0
+        for core in 0..32u32 {
+            let t0 = (core * 2) as u8;
+            let t1 = t0 + 1;
+            slots.push(CpuSlot {
+                group: 0,
+                index: t0,
+                core_id: core,
+                ccd_id: 0,
+                is_smt_sibling: false,
+                global_id: 0,
+            });
+            slots.push(CpuSlot {
+                group: 0,
+                index: t1,
+                core_id: core,
+                ccd_id: 0,
+                is_smt_sibling: true,
+                global_id: 0,
+            });
+        }
+        // Group 1: 4 threads on bits 1..=4 (bit 0 intentionally absent to catch core0 leaks), CCD1
+        for core in 0..2u32 {
+            let t0 = (1 + core * 2) as u8;
+            let t1 = t0 + 1;
+            slots.push(CpuSlot {
+                group: 1,
+                index: t0,
+                core_id: core,
+                ccd_id: 1,
+                is_smt_sibling: false,
+                global_id: 0,
+            });
+            slots.push(CpuSlot {
+                group: 1,
+                index: t1,
+                core_id: core,
+                ccd_id: 1,
+                is_smt_sibling: true,
+                global_id: 0,
+            });
+        }
+
+        let topo = Topology::from_slots(slots);
+        assert!(!topo.is_single_group());
+        assert_eq!(topo.slots.len(), 68);
+        assert_eq!(topo.physical_cores, 34);
+        assert_eq!(topo.ccds.len(), 2);
+        assert_eq!(topo.full_mask_for_group(0), u64::MAX);
+        assert_eq!(topo.max_threads_in_group(0), 64);
+        assert_eq!(topo.full_mask_for_group(1), 0b1_1110);
+        assert_eq!(topo.max_threads_in_group(1), 4);
+
+        // Selecting CCD1 in Group 1 with core0=true must NOT pollute bit 0 of Group 1.
+        let ccd1_with_c0 = RuleFlags {
+            ccd1: true,
+            core0: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            topo.calculate_mask(&ccd1_with_c0),
+            GroupMask {
+                group: 1,
+                mask: 0b1_1110,
+            }
+        );
+
+        // SMT clearing is isolated to the target group.
+        let ccd1_no_smt = RuleFlags {
+            ccd1: true,
+            core0: true,
+            smt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            topo.calculate_mask(&ccd1_no_smt),
+            GroupMask {
+                group: 1,
+                mask: 0b0_1010,
+            }
+        );
+
+        let ccd0_no_smt = RuleFlags {
+            ccd0: true,
+            core0: true,
+            smt: true,
+            ..Default::default()
+        };
+        let ccd0_mask = topo.calculate_mask(&ccd0_no_smt);
+        assert_eq!(ccd0_mask.group, 0);
+        assert_eq!(ccd0_mask.mask, 0x5555_5555_5555_5555);
+        assert_eq!(ccd0_mask.mask & (1u64 << 63), 0);
+        assert_ne!(ccd0_mask.mask & (1u64 << 62), 0);
+
+        // custom_mask targeting Group 1 intersects valid bits cleanly.
+        let custom_g1 = RuleFlags {
+            custom_mask: Some(GroupMask {
+                group: 1,
+                mask: 0b1_1111,
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            topo.calculate_mask(&custom_g1),
+            GroupMask {
+                group: 1,
+                mask: 0b1_1110,
+            }
+        );
+        assert_eq!(
+            format_group_mask(
+                GroupMask {
+                    group: 0,
+                    mask: 1u64 << 63,
+                },
+                64
+            ),
+            "0x8000000000000000"
+        );
+        assert_eq!(
+            format_group_mask(
+                GroupMask {
+                    group: 1,
+                    mask: 0b1_1110,
+                },
+                4
+            ),
+            "1:0x000000000000001E"
+        );
+
+        // 1C/1T with core0=false falls back to first_valid_mask instead of returning 0.
+        let single_thread = Topology::from_slots(vec![CpuSlot {
+            group: 0,
+            index: 0,
+            core_id: 0,
+            ccd_id: 0,
+            is_smt_sibling: false,
+            global_id: 0,
+        }]);
+        assert_eq!(
+            single_thread.calculate_mask(&RuleFlags {
+                core0: false,
+                ..Default::default()
+            }),
+            GroupMask { group: 0, mask: 1 }
+        );
+    }
+
+    fn build_cache_record(level: u8, group_count: u16, affinities: &[(u16, u64)]) -> Vec<u8> {
+        let anon_off = offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+        let level_off = anon_off + offset_of!(CACHE_RELATIONSHIP, Level);
+        let group_count_off = anon_off + offset_of!(CACHE_RELATIONSHIP, GroupCount);
+        let masks_off = anon_off + offset_of!(CACHE_RELATIONSHIP, Anonymous);
+        let min_size = anon_off + size_of::<CACHE_RELATIONSHIP>();
+        let var_size = masks_off + affinities.len() * size_of::<GROUP_AFFINITY>();
+        let size = min_size.max(var_size);
+
+        let mut rec = vec![0u8; size];
+        rec[offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Relationship)
+            ..offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Relationship) + 4]
+            .copy_from_slice(&RelationCache.0.to_le_bytes());
+        rec[offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Size)
+            ..offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Size) + 4]
+            .copy_from_slice(&(size as u32).to_le_bytes());
+        rec[level_off] = level;
+        rec[group_count_off..group_count_off + 2].copy_from_slice(&group_count.to_le_bytes());
+
+        for (i, &(group, mask)) in affinities.iter().enumerate() {
+            let off = masks_off + i * size_of::<GROUP_AFFINITY>();
+            let ga = GROUP_AFFINITY {
+                Mask: mask as usize,
+                Group: group,
+                Reserved: [0; 3],
+            };
+            let ga_bytes = unsafe {
+                std::slice::from_raw_parts(&ga as *const GROUP_AFFINITY as *const u8, size_of::<GROUP_AFFINITY>())
+            };
+            rec[off..off + size_of::<GROUP_AFFINITY>()].copy_from_slice(ga_bytes);
+        }
+
+        rec
+    }
+
+    fn pack_u64_buffer(raw: &[u8]) -> Vec<u64> {
+        let mut buf = vec![0u64; raw.len().div_ceil(size_of::<u64>())];
+        unsafe {
+            ptr::copy_nonoverlapping(raw.as_ptr(), buf.as_mut_ptr() as *mut u8, raw.len());
+        }
+        buf
+    }
+
+    #[test]
+    fn synthetic_processor_buffer_parsing_guards_bounds_and_legacy_group_count() {
+        let header_size = offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Anonymous);
+
+        // Over-large byte_len must be clamped to buf size.
+        let valid_rec = build_cache_record(3, 0, &[(0, 0x00FF)]);
+        let buf = pack_u64_buffer(&valid_rec);
+        let mut seen = Vec::new();
+        for_each_processor_record(&buf, usize::MAX, |rel, rec| {
+            seen.push((rel, rec.len()));
+        });
+        // Clamped buffer may include trailing zero padding shorter than a valid non-zero record.
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0], (RelationCache, valid_rec.len()));
+
+        // size < header_size (0 and 4) must terminate immediately without looping.
+        for bad_size in [0u32, (header_size as u32) - 4] {
+            let mut raw = valid_rec.clone();
+            let mut bad = vec![0u8; header_size];
+            bad[offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Relationship)
+                ..offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Relationship) + 4]
+                .copy_from_slice(&RelationCache.0.to_le_bytes());
+            bad[offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Size)
+                ..offset_of!(SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX, Size) + 4]
+                .copy_from_slice(&bad_size.to_le_bytes());
+            raw.extend_from_slice(&bad);
+            let buf = pack_u64_buffer(&raw);
+            let mut count = 0usize;
+            for_each_processor_record(&buf, raw.len(), |_, _| count += 1);
+            assert_eq!(count, 1);
+        }
+
+        // Truncated record extending beyond byte_len must be skipped.
+        let mut truncated_raw = valid_rec.clone();
+        truncated_raw.extend_from_slice(&valid_rec[..valid_rec.len() - 1]);
+        let truncated_buf = pack_u64_buffer(&truncated_raw);
+        let mut count = 0usize;
+        for_each_processor_record(&truncated_buf, truncated_raw.len(), |_, _| count += 1);
+        assert_eq!(count, 1);
+
+        // read_group_affinities guards integer overflow and out-of-bounds reads.
+        assert!(read_group_affinities(&valid_rec, 0, usize::MAX).is_empty());
+        assert!(read_group_affinities(&valid_rec, valid_rec.len(), 1).is_empty());
+
+        // End-to-end L3 parsing: legacy GroupCount == 0, GroupCount > 1, out-of-bounds GroupCount,
+        // and full-slice sort + dedup (distinct multi-group entries sharing first entry must survive).
+        let legacy = build_cache_record(3, 0, &[(0, 0x00FF)]);
+        let legacy_dup = build_cache_record(3, 1, &[(0, 0x00FF)]);
+        let multi_a = build_cache_record(3, 2, &[(0, 0x000F), (1, 0x00F0)]);
+        let multi_b = build_cache_record(3, 2, &[(0, 0x000F), (1, 0x0F00)]);
+        let multi_a_dup = build_cache_record(3, 2, &[(1, 0x00F0), (0, 0x000F)]);
+        let oob_group_count = build_cache_record(3, 4, &[(0, 0xFFFF)]);
+        let l2_ignored = build_cache_record(2, 1, &[(0, 0xFFFF)]);
+
+        let mut combined = Vec::new();
+        for rec in [
+            &multi_b,
+            &legacy,
+            &oob_group_count,
+            &multi_a,
+            &l2_ignored,
+            &legacy_dup,
+            &multi_a_dup,
+        ] {
+            combined.extend_from_slice(rec);
+        }
+        let combined_buf = pack_u64_buffer(&combined);
+        let parsed = parse_l3_caches_from_buffer(&combined_buf, combined.len());
+        assert_eq!(
+            parsed,
+            vec![
+                vec![(0, 0x000F), (1, 0x00F0)],
+                vec![(0, 0x000F), (1, 0x0F00)],
+                vec![(0, 0x00FF)],
+            ]
+        );
     }
 }
