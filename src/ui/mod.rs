@@ -808,7 +808,7 @@ fn run_deferred_action(cell: &RefCell<AppContext>, hwnd: HWND, action: DeferredU
                 return;
             };
             let s = strings(lang);
-            let imported = match config::load_from_path(&path) {
+            let imported = match config::load_strict_from_path(&path, config::MAX_IMPORT_BYTES) {
                 Ok(cfg) => cfg,
                 Err(_) => {
                     cell.borrow_mut().show_toast(s.import_read_failed.to_string());
@@ -1150,9 +1150,8 @@ unsafe extern "system" fn main_wndproc(
                         if ctx.dropdown.is_visible() {
                             ctx.dropdown.hide();
                         } else {
-                            let query = ctx.edits.get_text(ID_EDIT_TARGET);
                             ctx.edits.focus_target();
-                            ctx.show_dropdown_for_query(&query);
+                            ctx.show_dropdown_for_query("");
                         }
                         DeferredUiAction::None
                     }
@@ -1363,7 +1362,10 @@ unsafe extern "system" fn main_wndproc(
                             ctx.dropdown.move_highlight(1);
                         } else {
                             let query = ctx.edits.get_text(ID_EDIT_TARGET);
-                            ctx.show_dropdown_for_query(&query);
+                            let show_all =
+                                query.trim().is_empty() || ctx.config.find_rule(&query).is_some();
+                            let effective = if show_all { "" } else { query.as_str() };
+                            ctx.show_dropdown_for_query(effective);
                             if ctx.dropdown.is_visible() {
                                 ctx.dropdown.move_highlight(1);
                             }

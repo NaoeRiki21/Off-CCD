@@ -763,12 +763,42 @@ impl Config {
     }
 }
 
+pub const MAX_IMPORT_BYTES: u64 = 4 * 1024 * 1024;
+
 pub fn load_from_path(path: &Path) -> std::io::Result<Config> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(parse_ini(&decode_ini_bytes(&bytes))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Config::default()),
         Err(e) => Err(e),
     }
+}
+
+pub fn load_strict_from_path(path: &Path, max_bytes: u64) -> std::io::Result<Config> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "import path is not a regular file",
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "import file exceeds maximum allowed size",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.take(max_bytes.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "import file exceeds maximum allowed size",
+        ));
+    }
+    Ok(parse_ini(&decode_ini_bytes(&bytes)))
 }
 
 pub fn save_atomic(path: &Path, cfg: &Config) -> std::io::Result<()> {
@@ -1503,5 +1533,26 @@ CustomMask=
         );
         assert_eq!(cfg.rules[0].name, "ok.exe");
         assert!(cfg.find_rule("explorer.exe").is_none());
+    }
+
+    #[test]
+    fn load_strict_from_path_rejects_missing_dir_and_oversize() {
+        let dir = TempDirGuard::new("strict_load");
+        let missing = dir.path().join("missing.ini");
+        assert!(load_strict_from_path(&missing, MAX_IMPORT_BYTES).is_err());
+        assert!(load_strict_from_path(dir.path(), MAX_IMPORT_BYTES).is_err());
+
+        let small = dir.path().join("small.ini");
+        let mut cfg = Config::default();
+        cfg.upsert_rule("game.exe", RuleFlags { ccd1: true, ..Default::default() })
+            .unwrap();
+        save_atomic(&small, &cfg).unwrap();
+        let loaded = load_strict_from_path(&small, 4096).expect("valid file loads");
+        assert!(loaded.find_rule("game.exe").is_some());
+
+        let over = dir.path().join("over.ini");
+        std::fs::write(&over, vec![b'a'; 128]).unwrap();
+        let err = load_strict_from_path(&over, 64).expect_err("oversized file must fail");
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }

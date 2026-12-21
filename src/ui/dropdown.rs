@@ -299,6 +299,7 @@ impl DropdownState {
         };
         let clamped = dropdown_clamp_scroll_index(next, self.items.len());
         if clamped == self.scroll_idx {
+            self.wheel_accum = 0.0;
             return false;
         }
         self.scroll_idx = clamped;
@@ -316,6 +317,12 @@ impl DropdownState {
                 && pt.y < rc.bottom
             {
                 self.highlight_idx = self.hit_test_client(pt.x, pt.y, rc.right - rc.left);
+            }
+        }
+        if let Some(hi) = self.highlight_idx {
+            let visible = dropdown_visible_rows(self.items.len());
+            if hi < self.scroll_idx || hi >= self.scroll_idx + visible {
+                self.highlight_idx = None;
             }
         }
         unsafe {
