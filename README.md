@@ -33,7 +33,7 @@ Off-CCD (OCCD) v2 是一款面向性能玩家与工作站用户的轻量级 CPU 
 | 暂停监控 CPU 占用 | — | **0%**（`Condvar` 阻塞，0 次系统调用） |
 | 内存占用（后台静默） | — | 私有提交 **2.03 MB** / 工作集 **11.58 MB**（含共享 Direct2D/DirectWrite DLL） |
 | 60 秒压测稳定性（1s × 60 轮） | — | `Priv` 2.30 → 2.20 MB、`Handles` 恒 129、`GDI` 恒 16、`USER` 恒 7 |
-| 单文件 Release 体积 | 约 1.3 MB | **573.0 KB**（`586,752` 字节，零动态 CRT 依赖） |
+| 单文件 Release 体积 | 约 1.3 MB | **591.0 KB**（`605,184` 字节，零动态 CRT 依赖） |
 
 ### 核心功能
 
@@ -41,7 +41,7 @@ Off-CCD (OCCD) v2 是一款面向性能玩家与工作站用户的轻量级 CPU 
 - **可视化核心矩阵与自定义掩码：** 支持按 CCD 卡片直观勾选单核（带描边标识系统核心 0，每组支持「全选 / 清空」且至少保留 1 个线程），并与可编辑十六进制掩码双向实时联动（支持 `group:0xMASK` 多组格式）。
 - **六档优先级调节：** 支持「保持默认 / Idle / 低于正常 / 正常 / 高于正常 / 高」六档优先级，兼顾旧版 `High` / `Low` 布尔键无损迁移。
 - **3 个 Afterburner 风格预设槽：** 左键快速载入预设，右键弹出菜单保存当前配置或重命名槽位。
-- **规则管理列表：** 内置搜索筛选、在线 PID 状态灯与规则摘要胶囊；单击选中，双击跳转编辑，支持「新建 / 删除 / 全部还原」。
+- **规则管理列表：** 内置搜索筛选、在线 PID 状态灯与规则摘要胶囊；单击选中，双击跳转编辑，支持「新建 / 导入 / 删除 / 全部还原」（导入支持合并覆盖或替换全部规则，内置 4 MiB 上限校验）。
 - **单实例无重启唤醒：** 通过命名互斥量 `Local\Off-CCD_SingleInstance` 与自定义消息唤醒已有窗口；即使同时开启「静默启动」与「隐藏托盘图标」，再次双击 `Off-CCD.exe` 也会直接唤出主界面，不会强杀重启后台进程。
 - **托盘菜单与低打扰监控：** 右下角托盘左键显隐主界面，右键支持暂停/恢复监控、打开配置目录、全部还原与退出。扫描间隔可在 `1 / 2 / 3 / 5 / 10s` 间调节，默认开启「仅偏差时写入」并通过 PID 创建时间防复用。
 - **中英双语热切换与主题跟随：** 支持 `中文 / English` 原地热切换（无需重启进程），以及「跟随系统 / 深色 / 浅色」三种主题模式（实时响应系统深浅色切换）。
@@ -123,7 +123,7 @@ Measured on AMD Ryzen 9 8940HX (16C/32T) using the same live `ProcessConfig.ini`
 | CPU Usage (paused) | — | **0%** (blocked on `Condvar`, 0 syscalls) |
 | Memory (silent background) | — | **2.03 MB** Private / **11.58 MB** Working Set (incl. shared D2D/DWrite DLLs) |
 | 60s Soak Stability (1s × 60 scans) | — | `Priv` 2.30 → 2.20 MB, `Handles` 129 → 129, `GDI` 16 → 16, `USER` 7 → 7 |
-| Release Executable Size | ~1.3 MB | **573.0 KB** (`586,752` bytes, zero dynamic CRT DLLs) |
+| Release Executable Size | ~1.3 MB | **591.0 KB** (`605,184` bytes, zero dynamic CRT DLLs) |
 
 ### Key Features
 
@@ -131,7 +131,7 @@ Measured on AMD Ryzen 9 8940HX (16C/32T) using the same live `ProcessConfig.ini`
 - **Interactive Core Matrix & Hex Masks:** Toggle individual threads per CCD card (Core 0 is outlined; each group offers All/Clear while keeping at least 1 thread active), synced bidirectionally with an editable hex mask (`group:0xMASK` supported).
 - **Six Priority Levels:** Supports `Inherit / Idle / Below Normal / Normal / Above Normal / High` with seamless migration from legacy `High`/`Low` flags.
 - **3 Afterburner-Style Presets:** Left-click to load a preset; right-click to save current flags or rename the slot.
-- **Saved Rules Manager:** Real-time search, live PID status indicator, compact rule summary badges, double-click to edit, plus New, Delete, and Reset All actions.
+- **Saved Rules Manager:** Real-time search, live PID status indicator, compact rule summary badges, double-click to edit, plus New, Import, Delete, and Reset All actions (import merges/replaces rules safely with a 4 MiB size cap).
 - **Single-Instance Wake-Up:** Uses `Local\Off-CCD_SingleInstance` and a custom registered window message to restore the running window. Double-clicking `Off-CCD.exe` restores the UI even when both Silent Start and Hide Tray Icon are enabled, without killing or restarting the background monitor.
 - **Tray Controls & Configurable Scanning:** Left-click the tray icon to toggle window visibility; right-click to pause/resume, open the config folder, reset all processes, or exit. Supports `1 / 2 / 3 / 5 / 10s` intervals and `Write on Diff Only` (with process creation-time verification to avoid PID reuse bugs).
 - **Live Bilingual UI & System Theme:** Switch between Chinese and English in place without restarting, and follow Windows Light/Dark mode dynamically.
