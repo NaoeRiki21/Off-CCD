@@ -1,8 +1,10 @@
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
+use std::os::windows::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::sync::Once;
 
-use windows::core::{w, PCWSTR};
+use windows::core::{w, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct2D::Common::D2D_RECT_F;
 use windows::Win32::Graphics::Gdi::{
@@ -10,8 +12,14 @@ use windows::Win32::Graphics::Gdi::{
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, HDC, HFONT, OUT_DEFAULT_PRECIS,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_HIDEREADONLY, OFN_NOCHANGEDIR, OFN_PATHMUSTEXIST,
+    OPENFILENAMEW,
+};
 use windows::Win32::UI::Controls::EM_SETCUEBANNER;
-use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus, VK_ESCAPE, VK_RETURN};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    EnableWindow, SetFocus, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_UP,
+};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -20,13 +28,13 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostQuitMessage, RegisterClassExW, SendMessageW, SetForegroundWindow, SetWindowLongPtrW,
     SetWindowPos, SetWindowTextW, ShowWindow, TrackPopupMenuEx, TranslateMessage,
     BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CS_HREDRAW, CS_VREDRAW, ES_AUTOHSCROLL, GWLP_USERDATA, HMENU,
-    IDC_ARROW, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO, MF_CHECKED,
-    MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, SWP_NOACTIVATE, SWP_NOZORDER,
-    SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
-    WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS, WM_NCCREATE,
-    WM_NCDESTROY, WM_NULL, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_POPUP, WS_SYSMENU,
-    WS_TABSTOP, WS_VISIBLE,
+    IDC_ARROW, IDNO, IDYES, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONQUESTION, MB_OK, MB_YESNO,
+    MB_YESNOCANCEL, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TPM_TOPALIGN, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN,
+    WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_KILLFOCUS,
+    WM_NCCREATE, WM_NCDESTROY, WM_NULL, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_POPUP,
+    WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
 use crate::config::{is_blocked_process, Config, ProcessRule, ThemeMode, ALLOWED_INTERVALS};
@@ -55,6 +63,8 @@ pub const ID_EDIT_MASK: usize = 203;
 pub const WM_APP_EDIT_RETURN: u32 = 0x8000 + 110;
 pub const WM_APP_EDIT_KILLFOCUS: u32 = 0x8000 + 111;
 pub const WM_APP_EDIT_ESCAPE: u32 = 0x8000 + 112;
+pub const WM_APP_EDIT_DOWN: u32 = 0x8000 + 113;
+pub const WM_APP_EDIT_UP: u32 = 0x8000 + 114;
 
 const RENAME_CLASS_NAME: &str = "OffCCD_RenameDialog_v2";
 const ID_RENAME_EDIT: usize = 301;
@@ -143,6 +153,7 @@ pub enum HitAction {
     SaveRule,
     RuleRow(usize),
     RuleNew,
+    RuleImport,
     RuleDelete,
     RuleResetAll,
     MatrixDone,
@@ -285,26 +296,15 @@ pub fn filter_process_candidates(
 
     let mut out: Vec<ProcessCandidate> = map
         .into_iter()
-        .filter(|(lower, _)| q.is_empty() || lower.contains(&q))
+        .filter(|(lower, _)| q.is_empty() || lower.starts_with(&q))
         .map(|(_, c)| c)
         .collect();
 
     out.sort_by(|a, b| {
         let al = a.name.to_lowercase();
         let bl = b.name.to_lowercase();
-        let a_prefix = if q.is_empty() {
-            false
-        } else {
-            al.starts_with(&q)
-        };
-        let b_prefix = if q.is_empty() {
-            false
-        } else {
-            bl.starts_with(&q)
-        };
-        b_prefix
-            .cmp(&a_prefix)
-            .then_with(|| b.is_saved.cmp(&a.is_saved))
+        b.is_saved
+            .cmp(&a.is_saved)
             .then_with(|| (b.pid_count > 0).cmp(&(a.pid_count > 0)))
             .then_with(|| al.cmp(&bl))
     });
@@ -391,6 +391,20 @@ unsafe extern "system" fn edit_subclass_proc(
                     PostMessageW(Some(parent), WM_APP_EDIT_ESCAPE, WPARAM(uid_subclass), LPARAM(0))
                 };
                 return LRESULT(0);
+            }
+            if uid_subclass == ID_EDIT_TARGET {
+                if wparam.0 == VK_DOWN.0 as usize {
+                    let _ = unsafe {
+                        PostMessageW(Some(parent), WM_APP_EDIT_DOWN, WPARAM(uid_subclass), LPARAM(0))
+                    };
+                    return LRESULT(0);
+                }
+                if wparam.0 == VK_UP.0 as usize {
+                    let _ = unsafe {
+                        PostMessageW(Some(parent), WM_APP_EDIT_UP, WPARAM(uid_subclass), LPARAM(0))
+                    };
+                    return LRESULT(0);
+                }
             }
         }
         WM_CHAR => {
@@ -863,60 +877,66 @@ pub fn show_priority_menu(
     ALL_PRIORITIES.get(idx).copied()
 }
 
-const CMD_CANDIDATE_BASE: u32 = 5001;
-
-pub fn show_process_dropdown(
+pub fn pick_ini_file(
     hwnd: HWND,
-    screen_x: i32,
-    screen_y: i32,
-    candidates: &[ProcessCandidate],
-    lang: Lang,
-) -> Option<String> {
-    let s = strings(lang);
-    let menu = OwnedMenu::new(unsafe { CreatePopupMenu() }.ok()?)?;
+    title: &str,
+    ini_label: &str,
+    all_label: &str,
+) -> Option<PathBuf> {
+    let mut filter = Vec::<u16>::new();
+    filter.extend(ini_label.encode_utf16());
+    filter.push(0);
+    filter.extend("*.ini".encode_utf16());
+    filter.push(0);
+    filter.extend(all_label.encode_utf16());
+    filter.push(0);
+    filter.extend("*.*".encode_utf16());
+    filter.push(0);
+    filter.push(0);
 
-    if candidates.is_empty() {
-        let empty_w = to_wide_null(s.empty_rules);
-        unsafe {
-            AppendMenuW(menu.raw(), MF_STRING | MF_GRAYED, 0, PCWSTR(empty_w.as_ptr())).ok()?;
-        }
-        let _ = track_popup_owned(hwnd, menu.raw(), screen_x, screen_y);
+    let mut file_buf = vec![0u16; 32768];
+    let title_w = to_wide_null(title);
+
+    let mut ofn = OPENFILENAMEW {
+        lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwndOwner: hwnd,
+        lpstrFilter: PCWSTR(filter.as_ptr()),
+        nFilterIndex: 1,
+        lpstrFile: PWSTR(file_buf.as_mut_ptr()),
+        nMaxFile: file_buf.len() as u32,
+        lpstrTitle: PCWSTR(title_w.as_ptr()),
+        Flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_HIDEREADONLY | OFN_NOCHANGEDIR,
+        ..Default::default()
+    };
+
+    if !unsafe { GetOpenFileNameW(&mut ofn) }.as_bool() {
         return None;
     }
+    let end = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
+    (end > 0).then(|| PathBuf::from(OsString::from_wide(&file_buf[..end])))
+}
 
-    let max_items = candidates.len().min(60);
-    for (idx, item) in candidates.iter().take(max_items).enumerate() {
-        let badge = if item.is_blocked {
-            s.protected_badge.to_string()
-        } else if item.is_saved && item.pid_count > 0 {
-            format!("{} {} · {}", item.pid_count, s.pid_unit, s.saved_badge)
-        } else if item.is_saved {
-            s.saved_badge.to_string()
-        } else if item.pid_count > 0 {
-            format!("{} {}", item.pid_count, s.pid_unit)
-        } else {
-            String::new()
-        };
-        let label = if badge.is_empty() {
-            item.name.clone()
-        } else {
-            format!("{}\t{}", item.name, badge)
-        };
-        let wide = to_wide_null(&label);
-        unsafe {
-            AppendMenuW(
-                menu.raw(),
-                MF_STRING,
-                (CMD_CANDIDATE_BASE + idx as u32) as usize,
-                PCWSTR(wide.as_ptr()),
-            )
-            .ok()?;
-        }
+pub fn choose_import_mode(hwnd: HWND, title: &str, msg: &str) -> Option<bool> {
+    let title_w = to_wide_null(title);
+    let msg_w = to_wide_null(msg);
+    let res = unsafe {
+        MessageBoxW(
+            Some(hwnd),
+            PCWSTR(msg_w.as_ptr()),
+            PCWSTR(title_w.as_ptr()),
+            MB_YESNOCANCEL | MB_ICONQUESTION,
+        )
+    };
+    if res == IDYES {
+        Some(false)
+    } else if res == IDNO {
+        Some(true)
+    } else {
+        None
     }
-
-    let cmd = track_popup_owned(hwnd, menu.raw(), screen_x, screen_y)?;
-    let idx = cmd.checked_sub(CMD_CANDIDATE_BASE)? as usize;
-    candidates.get(idx).map(|c| c.name.clone())
 }
 
 pub fn show_info_warning(hwnd: HWND, title: &str, msg: &str) {
@@ -1422,18 +1442,35 @@ mod tests {
         assert!(!all.iter().any(|c| c.name.eq_ignore_ascii_case("global")));
         assert!(!all.iter().any(|c| c.name.eq_ignore_ascii_case("presets")));
         assert_eq!(all.iter().filter(|c| c.name.eq_ignore_ascii_case("cs2.exe")).count(), 1);
+        // Empty query ranks saved -> running -> alphabetical.
+        assert_eq!(all[0].name, "cs2.exe");
+        assert_eq!(all[1].name, "MyCSHelper.exe");
+        assert_eq!(all[2].name, "chrome.exe");
+        assert_eq!(all[3].name, "explorer.exe");
+        assert_eq!(all[4].name, "csgo.exe");
         let explorer = all.iter().find(|c| c.name == "explorer.exe").unwrap();
         assert!(explorer.is_blocked);
         assert!(!explorer.is_saved);
 
-        let filtered = filter_process_candidates(&rules, &running, &counts, "cs");
-        assert_eq!(filtered.len(), 3);
-        // Prefix matches (`cs2.exe` saved, `csgo.exe` unsaved) precede substring (`MyCSHelper.exe`).
+        let filtered = filter_process_candidates(&rules, &running, &counts, "CS");
+        // Prefix-only case-insensitive match: `MyCSHelper.exe` must NOT match `"CS"`.
+        assert_eq!(filtered.len(), 2);
         assert_eq!(filtered[0].name, "cs2.exe");
         assert!(filtered[0].is_saved);
         assert_eq!(filtered[0].pid_count, 1);
         assert_eq!(filtered[1].name, "csgo.exe");
-        assert_eq!(filtered[2].name, "MyCSHelper.exe");
+        assert!(!filtered.iter().any(|c| c.name == "MyCSHelper.exe"));
+    }
+
+    #[test]
+    fn filter_process_candidates_prefix_excludes_substring_matches() {
+        let rules = vec![sample_rule("my_game_helper.exe"), sample_rule("Game.exe")];
+        let running = vec!["super_game.exe".to_string(), "gamebar.exe".to_string()];
+        let counts = HashMap::new();
+
+        let hits = filter_process_candidates(&rules, &running, &counts, "game");
+        let names: Vec<&str> = hits.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["Game.exe", "gamebar.exe"]);
     }
 
     #[test]

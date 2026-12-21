@@ -1,3 +1,4 @@
+pub mod dropdown;
 pub mod render;
 pub mod theme;
 pub mod widgets;
@@ -32,16 +33,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SystemParametersInfoW, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
     GWLP_USERDATA, HICON, IDC_ARROW, IDC_HAND, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MSG,
     SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
     WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
     WS_OVERLAPPED, WS_SYSMENU,
 };
 
 use crate::autostart;
-use crate::config::{is_blocked_process, save_atomic, Config, ThemeMode};
+use crate::config::{self, is_blocked_process, save_atomic, Config, ThemeMode};
 use crate::handles::{OwnedBrush, OwnedFont, OwnedIcon};
 use crate::i18n::strings;
 use crate::monitor::{
@@ -51,15 +52,17 @@ use crate::monitor::{
 use crate::topology::{format_group_mask, parse_group_mask, GroupMask, RuleFlags, Topology};
 use crate::tray::{TrayCommand, TrayIcon, WM_APP_TRAY};
 
+use self::dropdown::{ProcessDropdown, WM_APP_DROPDOWN_PICK};
 use self::render::{RenderState, Renderer};
 use self::theme::{apply_dwm, resolve_dark, Palette};
 use self::widgets::{
-    confirm_reset_all, create_ui_font, dip_to_px, filter_process_candidates, filter_rules,
-    hit_test, prompt_rename_preset, px_to_dip, screen_pt_from_client, scroll_offset_clamp,
-    show_info_warning, show_preset_menu, show_priority_menu, show_process_dropdown,
+    choose_import_mode, confirm_reset_all, create_ui_font, dip_to_px, filter_process_candidates,
+    filter_rules, hit_test, pick_ini_file, prompt_rename_preset, px_to_dip, screen_pt_from_client,
+    scroll_offset_clamp, show_info_warning, show_preset_menu, show_priority_menu,
     show_settings_menu, target_combo_rect, to_wide_null, EditControls, HitAction, HitZone,
-    PresetAction, SettingsAction, ViewKind, CLIENT_HEIGHT_DIP, CLIENT_WIDTH_DIP, ID_EDIT_MASK,
-    ID_EDIT_SEARCH, ID_EDIT_TARGET, WM_APP_EDIT_ESCAPE, WM_APP_EDIT_KILLFOCUS, WM_APP_EDIT_RETURN,
+    PresetAction, ProcessCandidate, SettingsAction, ViewKind, CLIENT_HEIGHT_DIP, CLIENT_WIDTH_DIP,
+    ID_EDIT_MASK, ID_EDIT_SEARCH, ID_EDIT_TARGET, WM_APP_EDIT_DOWN, WM_APP_EDIT_ESCAPE,
+    WM_APP_EDIT_KILLFOCUS, WM_APP_EDIT_RETURN, WM_APP_EDIT_UP,
 };
 
 pub const WINDOW_CLASS: &str = "OffCCD_MainWindow_v2";
@@ -92,6 +95,7 @@ pub struct AppContext {
     pub tray: Option<TrayIcon>,
     pub renderer: Renderer,
     pub edits: EditControls,
+    pub dropdown: ProcessDropdown,
     pub view: ViewKind,
     pub draft_name: String,
     pub draft_flags: RuleFlags,
@@ -247,6 +251,9 @@ impl AppContext {
             self.edits.set_cue_banners(self.config.global.language);
         }
 
+        self.dropdown
+            .set_appearance(self.is_dark, self.dpi, self.config.global.language);
+
         self.refresh_tray_tooltip();
         if let Some(msg) = success_toast {
             self.show_toast(msg);
@@ -256,10 +263,40 @@ impl AppContext {
         true
     }
 
+    fn collect_process_candidates(&self, query: &str) -> Vec<ProcessCandidate> {
+        let running = if self.running_snapshot.running_names.is_empty() {
+            list_running_names()
+        } else {
+            self.running_snapshot.running_names.clone()
+        };
+        filter_process_candidates(
+            &self.config.rules,
+            &running,
+            &self.running_snapshot.active_pid_counts,
+            query,
+        )
+    }
+
+    fn show_dropdown_for_query(&mut self, query: &str) {
+        let candidates = self.collect_process_candidates(query);
+        if candidates.is_empty() {
+            self.dropdown.hide();
+        } else {
+            self.dropdown.show_for_combo(
+                self.hwnd,
+                candidates,
+                self.is_dark,
+                self.dpi,
+                self.config.global.language,
+            );
+        }
+    }
+
     fn switch_view(&mut self, next: ViewKind) {
         if self.view == next {
             return;
         }
+        self.dropdown.hide();
         self.view = next;
         self.hover_action = None;
         self.last_click = None;
@@ -515,9 +552,9 @@ enum DeferredUiAction {
     None,
     SaveRule,
     OpenSettingsMenu,
-    OpenComboDrop,
     OpenPriorityMenu,
     OpenPresetMenu { slot: usize, sx: i32, sy: i32 },
+    ImportRules,
     ConfirmResetAll,
     OpenConfigDir,
     ToggleTrayVisibilityWindow,
@@ -556,6 +593,7 @@ fn run_deferred_action(cell: &RefCell<AppContext>, hwnd: HWND, action: DeferredU
         DeferredUiAction::SaveRule => {
             let blocked_warning: Option<(String, String)> = {
                 let mut ctx = cell.borrow_mut();
+                ctx.dropdown.hide();
                 ctx.draft_name = ctx.edits.get_text(ID_EDIT_TARGET);
                 if !ctx.commit_mask_edit_if_dirty() {
                     return;
@@ -699,29 +737,6 @@ fn run_deferred_action(cell: &RefCell<AppContext>, hwnd: HWND, action: DeferredU
                 }
             }
         }
-        DeferredUiAction::OpenComboDrop => {
-            let (candidates, lang, sx, sy) = {
-                let ctx = cell.borrow();
-                let query = ctx.edits.get_text(ID_EDIT_TARGET);
-                let running = if ctx.running_snapshot.running_names.is_empty() {
-                    list_running_names()
-                } else {
-                    ctx.running_snapshot.running_names.clone()
-                };
-                let candidates = filter_process_candidates(
-                    &ctx.config.rules,
-                    &running,
-                    &ctx.running_snapshot.active_pid_counts,
-                    &query,
-                );
-                let combo = target_combo_rect();
-                let (sx, sy) = screen_pt_from_client(hwnd, combo.left, combo.bottom + 2.0, ctx.dpi);
-                (candidates, ctx.config.global.language, sx, sy)
-            };
-            if let Some(selected) = show_process_dropdown(hwnd, sx, sy, &candidates, lang) {
-                cell.borrow_mut().load_rule_into_draft(&selected);
-            }
-        }
         DeferredUiAction::OpenPriorityMenu => {
             let (current, lang, sx, sy) = {
                 let ctx = cell.borrow();
@@ -777,6 +792,77 @@ fn run_deferred_action(cell: &RefCell<AppContext>, hwnd: HWND, action: DeferredU
                 }
             }
         }
+        DeferredUiAction::ImportRules => {
+            let (lang, title, ini_label, all_label) = {
+                let ctx = cell.borrow();
+                let lang = ctx.config.global.language;
+                let s = strings(lang);
+                (
+                    lang,
+                    s.import_dialog_title.to_string(),
+                    s.import_filter_ini.to_string(),
+                    s.import_filter_all.to_string(),
+                )
+            };
+            let Some(path) = pick_ini_file(hwnd, &title, &ini_label, &all_label) else {
+                return;
+            };
+            let s = strings(lang);
+            let imported = match config::load_from_path(&path) {
+                Ok(cfg) => cfg,
+                Err(_) => {
+                    cell.borrow_mut().show_toast(s.import_read_failed.to_string());
+                    return;
+                }
+            };
+            if imported.rules.is_empty() {
+                let mut msg = s.import_empty.to_string();
+                if !imported.sanitized_removed.is_empty() {
+                    msg.push_str(
+                        &s.import_skipped_suffix
+                            .replace("{n}", &imported.sanitized_removed.len().to_string()),
+                    );
+                }
+                cell.borrow_mut().show_toast(msg);
+                return;
+            }
+            let mode_desc = s
+                .import_mode_desc
+                .replace("{n}", &imported.rules.len().to_string());
+            let Some(replace_all) = choose_import_mode(hwnd, s.import_mode_title, &mode_desc)
+            else {
+                return;
+            };
+
+            let mut ctx = cell.borrow_mut();
+            let mut next = ctx.config.clone();
+            let stats = next.merge_rules(
+                &imported.rules,
+                imported.sanitized_removed.len(),
+                replace_all,
+            );
+            let mut summary = s
+                .import_summary
+                .replace("{total}", &stats.total.to_string())
+                .replace("{added}", &stats.added.to_string())
+                .replace("{updated}", &stats.updated.to_string());
+            if stats.skipped_blocked > 0 {
+                summary.push_str(
+                    &s.import_skipped_suffix
+                        .replace("{n}", &stats.skipped_blocked.to_string()),
+                );
+            }
+            if ctx.try_commit_config(next, Some(summary)) {
+                ctx.search_query.clear();
+                ctx.edits.set_text(ID_EDIT_SEARCH, "");
+                ctx.scroll_rules = 0.0;
+                ctx.hover_action = None;
+                ctx.last_click = None;
+                ctx.selected_rule = ctx.config.rules.first().map(|r| r.name.clone());
+                ctx.monitor.trigger_scan_now();
+                ctx.invalidate();
+            }
+        }
         DeferredUiAction::ConfirmResetAll => {
             let (title, desc, topo, lang) = {
                 let ctx = cell.borrow();
@@ -802,6 +888,9 @@ fn run_deferred_action(cell: &RefCell<AppContext>, hwnd: HWND, action: DeferredU
         DeferredUiAction::ToggleTrayVisibilityWindow => {
             let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
             if visible {
+                if let Ok(mut ctx) = cell.try_borrow_mut() {
+                    ctx.dropdown.hide();
+                }
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_HIDE);
                 }
@@ -978,13 +1067,18 @@ unsafe extern "system" fn main_wndproc(
         }
 
         WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) as u16) as i16 as f32 / 120.0;
+            let raw_delta = ((wparam.0 >> 16) as u16) as i16;
+            let delta = raw_delta as f32 / 120.0;
             let mut pt = POINT {
                 x: (lparam.0 as u32 & 0xFFFF) as i16 as i32,
                 y: ((lparam.0 as u32 >> 16) & 0xFFFF) as i16 as i32,
             };
             let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
             if let Ok(mut ctx) = cell.try_borrow_mut() {
+                if ctx.dropdown.is_visible() {
+                    let _ = ctx.dropdown.scroll_wheel(raw_delta);
+                    return LRESULT(0);
+                }
                 let x = px_to_dip(pt.x, ctx.dpi);
                 let y = px_to_dip(pt.y, ctx.dpi);
                 match ctx.view {
@@ -1033,7 +1127,13 @@ unsafe extern "system" fn main_wndproc(
                 };
                 let x = px_to_dip(x_px, ctx.dpi);
                 let y = px_to_dip(y_px, ctx.dpi);
-                let Some((_, action)) = hit_test(&ctx.hit_zones, x, y) else {
+                let hit = hit_test(&ctx.hit_zones, x, y);
+                let on_combo = hit.is_some_and(|(_, a)| a == HitAction::ComboDrop)
+                    || (ctx.view == ViewKind::Edit && target_combo_rect().contains(x, y));
+                if !on_combo {
+                    ctx.dropdown.hide();
+                }
+                let Some((_, action)) = hit else {
                     return LRESULT(0);
                 };
                 match action {
@@ -1046,7 +1146,16 @@ unsafe extern "system" fn main_wndproc(
                         DeferredUiAction::None
                     }
                     HitAction::SettingsGear => DeferredUiAction::OpenSettingsMenu,
-                    HitAction::ComboDrop => DeferredUiAction::OpenComboDrop,
+                    HitAction::ComboDrop => {
+                        if ctx.dropdown.is_visible() {
+                            ctx.dropdown.hide();
+                        } else {
+                            let query = ctx.edits.get_text(ID_EDIT_TARGET);
+                            ctx.edits.focus_target();
+                            ctx.show_dropdown_for_query(&query);
+                        }
+                        DeferredUiAction::None
+                    }
                     HitAction::Preset(slot) => {
                         let flags = ctx.config.presets[slot].flags;
                         let name = ctx.config.presets[slot].name.clone();
@@ -1106,6 +1215,7 @@ unsafe extern "system" fn main_wndproc(
                         ctx.edits.focus_target();
                         DeferredUiAction::None
                     }
+                    HitAction::RuleImport => DeferredUiAction::ImportRules,
                     HitAction::RuleDelete => {
                         ctx.last_click = None;
                         if let Some(sel) = ctx.selected_rule.clone() {
@@ -1194,7 +1304,15 @@ unsafe extern "system" fn main_wndproc(
                 if let Ok(mut ctx) = cell.try_borrow_mut() {
                     if !ctx.edits.suppress_change {
                         if ctrl_id == ID_EDIT_TARGET {
-                            ctx.draft_name = ctx.edits.get_text(ID_EDIT_TARGET);
+                            let text = ctx.edits.get_text(ID_EDIT_TARGET);
+                            ctx.draft_name = text.clone();
+                            if ctx.view == ViewKind::Edit {
+                                if text.trim().is_empty() {
+                                    ctx.dropdown.hide();
+                                } else {
+                                    ctx.show_dropdown_for_query(&text);
+                                }
+                            }
                         } else if ctrl_id == ID_EDIT_SEARCH {
                             ctx.search_query = ctx.edits.get_text(ID_EDIT_SEARCH);
                             ctx.scroll_rules = 0.0;
@@ -1211,10 +1329,70 @@ unsafe extern "system" fn main_wndproc(
         WM_APP_EDIT_RETURN => {
             let ctrl_id = wparam.0;
             if ctrl_id == ID_EDIT_TARGET {
-                run_deferred_action(cell, hwnd, DeferredUiAction::SaveRule);
+                let picked = if let Ok(mut ctx) = cell.try_borrow_mut() {
+                    if ctx.dropdown.is_visible() {
+                        if let Some(name) = ctx.dropdown.highlighted_name() {
+                            ctx.dropdown.hide();
+                            ctx.load_rule_into_draft(&name);
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !picked {
+                    run_deferred_action(cell, hwnd, DeferredUiAction::SaveRule);
+                }
             } else if ctrl_id == ID_EDIT_MASK {
                 if let Ok(mut ctx) = cell.try_borrow_mut() {
                     let _ = ctx.commit_mask_edit_if_dirty();
+                }
+            }
+            return LRESULT(0);
+        }
+
+        WM_APP_EDIT_DOWN => {
+            if wparam.0 == ID_EDIT_TARGET {
+                if let Ok(mut ctx) = cell.try_borrow_mut() {
+                    if ctx.view == ViewKind::Edit {
+                        if ctx.dropdown.is_visible() {
+                            ctx.dropdown.move_highlight(1);
+                        } else {
+                            let query = ctx.edits.get_text(ID_EDIT_TARGET);
+                            ctx.show_dropdown_for_query(&query);
+                            if ctx.dropdown.is_visible() {
+                                ctx.dropdown.move_highlight(1);
+                            }
+                        }
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+
+        WM_APP_EDIT_UP => {
+            if wparam.0 == ID_EDIT_TARGET {
+                if let Ok(mut ctx) = cell.try_borrow_mut() {
+                    if ctx.dropdown.is_visible() {
+                        ctx.dropdown.move_highlight(-1);
+                    }
+                }
+            }
+            return LRESULT(0);
+        }
+
+        WM_APP_DROPDOWN_PICK => {
+            if let Ok(mut ctx) = cell.try_borrow_mut() {
+                if ctx.dropdown.is_visible() && ctx.dropdown.generation() == lparam.0 as u64 {
+                    let picked = ctx.dropdown.item_name(wparam.0);
+                    ctx.dropdown.hide();
+                    if let Some(name) = picked {
+                        ctx.load_rule_into_draft(&name);
+                    }
                 }
             }
             return LRESULT(0);
@@ -1229,6 +1407,7 @@ unsafe extern "system" fn main_wndproc(
             } else if ctrl_id == ID_EDIT_TARGET {
                 if let Ok(mut ctx) = cell.try_borrow_mut() {
                     ctx.draft_name = ctx.edits.get_text(ID_EDIT_TARGET);
+                    ctx.dropdown.hide();
                 }
             }
             return LRESULT(0);
@@ -1236,7 +1415,13 @@ unsafe extern "system" fn main_wndproc(
 
         WM_APP_EDIT_ESCAPE => {
             let ctrl_id = wparam.0;
-            if ctrl_id == ID_EDIT_MASK {
+            if ctrl_id == ID_EDIT_TARGET {
+                if let Ok(mut ctx) = cell.try_borrow_mut() {
+                    if ctx.dropdown.is_visible() {
+                        ctx.dropdown.hide();
+                    }
+                }
+            } else if ctrl_id == ID_EDIT_MASK {
                 if let Ok(mut ctx) = cell.try_borrow_mut() {
                     ctx.sync_mask_edit_only();
                 }
@@ -1293,12 +1478,29 @@ unsafe extern "system" fn main_wndproc(
                             ctx.is_dark = new_dark;
                             let _ = apply_dwm(hwnd, ctx.is_dark);
                             ctx.rebuild_edit_brush();
+                            let (is_dark, dpi, lang) =
+                                (ctx.is_dark, ctx.dpi, ctx.config.global.language);
+                            ctx.dropdown.set_appearance(is_dark, dpi, lang);
                             ctx.invalidate();
                         }
                     }
                 }
             }
             return LRESULT(0);
+        }
+
+        WM_MOVE => {
+            if let Ok(mut ctx) = cell.try_borrow_mut() {
+                ctx.dropdown.hide();
+            }
+        }
+
+        WM_ACTIVATE => {
+            if (wparam.0 & 0xFFFF) as u32 == WA_INACTIVE {
+                if let Ok(mut ctx) = cell.try_borrow_mut() {
+                    ctx.dropdown.hide();
+                }
+            }
         }
 
         WM_DPICHANGED => {
@@ -1319,9 +1521,12 @@ unsafe extern "system" fn main_wndproc(
                 }
             }
             if let Ok(mut ctx) = cell.try_borrow_mut() {
+                ctx.dropdown.hide();
                 ctx.dpi = new_dpi;
                 ctx.rebuild_fonts();
                 ctx.edits.sync_layout(ctx.view, ctx.dpi);
+                let (is_dark, dpi, lang) = (ctx.is_dark, ctx.dpi, ctx.config.global.language);
+                ctx.dropdown.set_appearance(is_dark, dpi, lang);
                 ctx.invalidate();
             }
             return LRESULT(0);
@@ -1353,6 +1558,9 @@ unsafe extern "system" fn main_wndproc(
         }
 
         WM_CLOSE => {
+            if let Ok(mut ctx) = cell.try_borrow_mut() {
+                ctx.dropdown.hide();
+            }
             unsafe {
                 let _ = ShowWindow(hwnd, SW_HIDE);
             }
@@ -1361,6 +1569,7 @@ unsafe extern "system" fn main_wndproc(
 
         WM_DESTROY => {
             if let Ok(mut ctx) = cell.try_borrow_mut() {
+                ctx.dropdown.destroy();
                 if ctx.toast_timer_active {
                     unsafe {
                         let _ = KillTimer(Some(hwnd), TIMER_ID_TOAST);
@@ -1534,6 +1743,7 @@ pub fn run_app(
     let _ = apply_dwm(hwnd, is_dark);
 
     let edits = EditControls::create(hwnd, hinst)?;
+    let dropdown = ProcessDropdown::create(hwnd, hinst, is_dark, dpi, cfg.global.language)?;
     let monitor = MonitorController::start((*topo_arc).clone(), &cfg, Some(hwnd.0 as isize));
     let running_snapshot = monitor.snapshot();
 
@@ -1563,6 +1773,7 @@ pub fn run_app(
         tray: Some(tray),
         renderer,
         edits,
+        dropdown,
         view: ViewKind::Edit,
         draft_name,
         draft_flags,

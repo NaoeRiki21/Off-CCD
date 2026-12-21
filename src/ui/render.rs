@@ -1426,7 +1426,7 @@ fn draw_rules_view(
         rt.PopAxisAlignedClip();
     }
 
-    // 3. Bottom divider + 3 action buttons
+    // 3. Bottom divider + 4 action buttons
     draw_line(
         rt,
         BODY_PAD_X,
@@ -1440,16 +1440,17 @@ fn draw_rules_view(
     let has_selection = state
         .selected_rule
         .is_some_and(|sel| filtered.iter().any(|(_, r)| r.name.eq_ignore_ascii_case(sel)));
-    let gap = 8.0;
-    let total = CONTENT_WIDTH_DIP - gap * 2.0;
-    let w_new = total / 3.25;
-    let w_del = total / 3.25;
-    let w_reset = total - w_new - w_del;
+    let gap = 6.0;
+    let w_new = 73.0;
+    let w_import = 73.0;
+    let w_del = 73.0;
+    let w_reset = CONTENT_WIDTH_DIP - w_new - w_import - w_del - gap * 3.0;
     let btn_y = 438.0;
     let btn_h = 36.0;
 
     let r_new = RectF::from_xywh(BODY_PAD_X, btn_y, w_new, btn_h);
-    let r_del = RectF::from_xywh(r_new.right + gap, btn_y, w_del, btn_h);
+    let r_import = RectF::from_xywh(r_new.right + gap, btn_y, w_import, btn_h);
+    let r_del = RectF::from_xywh(r_import.right + gap, btn_y, w_del, btn_h);
     let r_reset = RectF::from_xywh(r_del.right + gap, btn_y, w_reset, btn_h);
 
     let draw_btn = |r: RectF, label: &str, bg: &ID2D1SolidColorBrush, fg: &ID2D1SolidColorBrush, border: bool, buf: &mut Vec<u16>| {
@@ -1477,6 +1478,23 @@ fn draw_rules_view(
     hit_zones.push(HitZone {
         rect: r_new,
         action: HitAction::RuleNew,
+    });
+
+    draw_btn(
+        r_import,
+        s.import_rules,
+        if state.hover_action == Some(HitAction::RuleImport) {
+            &brushes.surface_hover
+        } else {
+            &brushes.surface
+        },
+        &brushes.fg_soft,
+        true,
+        buf,
+    );
+    hit_zones.push(HitZone {
+        rect: r_import,
+        action: HitAction::RuleImport,
     });
 
     let del_bg = if has_selection {

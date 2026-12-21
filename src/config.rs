@@ -90,6 +90,14 @@ struct UnknownSection {
     lines: Vec<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImportStats {
+    pub added: usize,
+    pub updated: usize,
+    pub total: usize,
+    pub skipped_blocked: usize,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     pub global: GlobalSettings,
@@ -709,6 +717,50 @@ impl Config {
             .iter()
             .find(|r| r.name.eq_ignore_ascii_case(trimmed))
     }
+
+    pub fn merge_rules(
+        &mut self,
+        incoming: &[ProcessRule],
+        skipped_blocked: usize,
+        replace_all: bool,
+    ) -> ImportStats {
+        let mut skipped = skipped_blocked;
+        let mut added = 0usize;
+        let mut updated = 0usize;
+
+        if replace_all {
+            self.rules.clear();
+            self.rule_extras.clear();
+        }
+
+        for rule in incoming {
+            let Ok(trimmed) = validate_rule_name(&rule.name) else {
+                skipped += 1;
+                continue;
+            };
+            if let Some(existing) = self
+                .rules
+                .iter_mut()
+                .find(|r| r.name.eq_ignore_ascii_case(trimmed))
+            {
+                existing.flags = rule.flags;
+                updated += 1;
+            } else {
+                self.rules.push(ProcessRule {
+                    name: trimmed.to_string(),
+                    flags: rule.flags,
+                });
+                added += 1;
+            }
+        }
+
+        ImportStats {
+            added,
+            updated,
+            total: self.rules.len(),
+            skipped_blocked: skipped,
+        }
+    }
 }
 
 pub fn load_from_path(path: &Path) -> std::io::Result<Config> {
@@ -1304,5 +1356,152 @@ CustomMask=
         assert!(save_atomic(&target_dir, &cfg).is_err());
         assert!(target_dir.is_dir());
         assert!(!target_dir_tmp.exists());
+    }
+
+    #[test]
+    fn merge_rules_appends_and_overwrites_case_insensitively() {
+        let mut cfg = Config::default();
+        cfg.global.silent = true;
+        cfg.presets[0].name = "Gaming".to_string();
+        cfg.upsert_rule(
+            "existing.exe",
+            RuleFlags {
+                ccd0: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        cfg.upsert_rule(
+            "keep.exe",
+            RuleFlags {
+                smt: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let incoming = vec![
+            ProcessRule {
+                name: "EXISTING.EXE".to_string(),
+                flags: RuleFlags {
+                    ccd1: true,
+                    priority: Priority::High,
+                    ..Default::default()
+                },
+            },
+            ProcessRule {
+                name: "brandnew.exe".to_string(),
+                flags: RuleFlags {
+                    core0: false,
+                    ccd1: true,
+                    ..Default::default()
+                },
+            },
+        ];
+
+        let stats = cfg.merge_rules(&incoming, 1, false);
+        assert_eq!(
+            stats,
+            ImportStats {
+                added: 1,
+                updated: 1,
+                total: 3,
+                skipped_blocked: 1,
+            }
+        );
+        assert!(cfg.global.silent);
+        assert_eq!(cfg.presets[0].name, "Gaming");
+        assert!(cfg.find_rule("keep.exe").unwrap().flags.smt);
+        assert!(cfg.find_rule("existing.exe").unwrap().flags.ccd1);
+        assert_eq!(
+            cfg.find_rule("existing.exe").unwrap().flags.priority,
+            Priority::High
+        );
+        assert!(cfg.find_rule("brandnew.exe").is_some());
+    }
+
+    #[test]
+    fn merge_rules_replace_all_clears_existing_and_preserves_global() {
+        let mut cfg = Config::default();
+        cfg.global.interval_sec = 5;
+        cfg.global.theme = ThemeMode::Light;
+        cfg.presets[1].name = "Work".to_string();
+        cfg.upsert_rule("old.exe", RuleFlags::default()).unwrap();
+
+        let incoming = vec![
+            ProcessRule {
+                name: "new1.exe".to_string(),
+                flags: RuleFlags {
+                    ccd0: true,
+                    ..Default::default()
+                },
+            },
+            ProcessRule {
+                name: "NEW1.EXE".to_string(),
+                flags: RuleFlags {
+                    ccd1: true,
+                    ..Default::default()
+                },
+            },
+        ];
+
+        let stats = cfg.merge_rules(&incoming, 0, true);
+        assert_eq!(
+            stats,
+            ImportStats {
+                added: 1,
+                updated: 1,
+                total: 1,
+                skipped_blocked: 0,
+            }
+        );
+        assert_eq!(cfg.global.interval_sec, 5);
+        assert_eq!(cfg.global.theme, ThemeMode::Light);
+        assert_eq!(cfg.presets[1].name, "Work");
+        assert!(cfg.find_rule("old.exe").is_none());
+        assert!(cfg.find_rule("new1.exe").unwrap().flags.ccd1);
+    }
+
+    #[test]
+    fn merge_rules_skips_blocked_and_invalid_names() {
+        let mut cfg = Config::default();
+        let incoming = vec![
+            ProcessRule {
+                name: "explorer.exe".to_string(),
+                flags: RuleFlags::default(),
+            },
+            ProcessRule {
+                name: "Global".to_string(),
+                flags: RuleFlags::default(),
+            },
+            ProcessRule {
+                name: "noext".to_string(),
+                flags: RuleFlags::default(),
+            },
+            ProcessRule {
+                name: "bad].exe".to_string(),
+                flags: RuleFlags::default(),
+            },
+            ProcessRule {
+                name: "  ok.exe  ".to_string(),
+                flags: RuleFlags {
+                    ccd1: true,
+                    ..Default::default()
+                },
+            },
+        ];
+
+        let stats = cfg.merge_rules(&incoming, 2, false);
+        assert_eq!(
+            stats,
+            ImportStats {
+                added: 1,
+                updated: 0,
+                total: 1,
+                skipped_blocked: 6,
+            }
+        );
+        assert_eq!(cfg.rules[0].name, "ok.exe");
+        assert!(cfg.find_rule("explorer.exe").is_none());
     }
 }
