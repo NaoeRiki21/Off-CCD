@@ -20,7 +20,9 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow};
+use windows::Win32::UI::HiDpi::{
+    AdjustWindowRectExForDpi, GetDpiForSystem, GetDpiForWindow, GetSystemMetricsForDpi,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetDoubleClickTime, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
 };
@@ -29,14 +31,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetMessageW,
     GetSystemMetrics, GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, KillTimer,
     LoadCursorW, LoadIconW, LoadImageW, PostQuitMessage, RegisterClassExW, RegisterWindowMessageW,
-    SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE,
-    GWLP_USERDATA, HICON, IDC_ARROW, IDC_HAND, IDI_APPLICATION, IMAGE_ICON, LR_DEFAULTCOLOR, MSG,
-    SM_CXSCREEN, SM_CYSCREEN, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE,
-    SW_SHOW, SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY,
-    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_MOVE, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR,
+    SendMessageW, SetCursor, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW,
+    EN_CHANGE, GWLP_USERDATA, HICON, ICON_BIG, ICON_SMALL, IDC_ARROW, IDC_HAND, IDI_APPLICATION,
+    IMAGE_ICON, LR_DEFAULTCOLOR, MSG, SM_CXICON, SM_CXSCREEN, SM_CXSMICON, SM_CYICON, SM_CYSCREEN,
+    SM_CYSMICON, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_RESTORE, SW_SHOW,
+    SW_SHOWNORMAL, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, WA_INACTIVE, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_ACTIVATE, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_CTLCOLOREDIT, WM_DESTROY, WM_DPICHANGED,
+    WM_ERASEBKGND, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCREATE,
+    WM_NCDESTROY, WM_PAINT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETICON,
     WM_SETTINGCHANGE, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_MINIMIZEBOX,
     WS_OVERLAPPED, WS_SYSMENU,
 };
@@ -87,6 +90,7 @@ impl Drop for ComGuard {
 
 pub struct AppContext {
     pub hwnd: HWND,
+    pub hinst: HINSTANCE,
     pub config_path: PathBuf,
     pub exe_path: PathBuf,
     pub config: Config,
@@ -119,6 +123,8 @@ pub struct AppContext {
     pub edit_bg_brush: Option<OwnedBrush>,
     pub ui_font: Option<OwnedFont>,
     pub mono_font: Option<OwnedFont>,
+    pub big_icon: Option<OwnedIcon>,
+    pub small_icon: Option<OwnedIcon>,
     pub tracking_mouse: bool,
     pub show_window_msg: u32,
 }
@@ -1527,6 +1533,24 @@ unsafe extern "system" fn main_wndproc(
                 ctx.dpi = new_dpi;
                 ctx.rebuild_fonts();
                 ctx.edits.sync_layout(ctx.view, ctx.dpi);
+                let (new_big, new_small) = load_app_icons_for_dpi(ctx.hinst, ctx.dpi);
+                unsafe {
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_BIG as usize)),
+                        Some(LPARAM(new_big.1 .0 as isize)),
+                    );
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SETICON,
+                        Some(WPARAM(ICON_SMALL as usize)),
+                        Some(LPARAM(new_small.1 .0 as isize)),
+                    );
+                }
+                // Replace only after WM_SETICON completes so old HICONs are never freed while bound.
+                ctx.big_icon = new_big.0;
+                ctx.small_icon = new_small.0;
                 let (is_dark, dpi, lang) = (ctx.is_dark, ctx.dpi, ctx.config.global.language);
                 ctx.dropdown.set_appearance(is_dark, dpi, lang);
                 ctx.invalidate();
@@ -1597,14 +1621,14 @@ unsafe extern "system" fn main_wndproc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-fn load_app_icon(hinst: HINSTANCE) -> (Option<OwnedIcon>, HICON) {
+fn load_app_icon_sized(hinst: HINSTANCE, cx: i32, cy: i32) -> (Option<OwnedIcon>, HICON) {
     if let Ok(handle) = unsafe {
         LoadImageW(
             Some(hinst.into()),
             PCWSTR(APP_ICON_RESOURCE_ID as *const u16),
             IMAGE_ICON,
-            0,
-            0,
+            cx,
+            cy,
             LR_DEFAULTCOLOR,
         )
     } {
@@ -1615,6 +1639,23 @@ fn load_app_icon(hinst: HINSTANCE) -> (Option<OwnedIcon>, HICON) {
     }
     let fallback = unsafe { LoadIconW(None, IDI_APPLICATION) }.unwrap_or_default();
     (None, fallback)
+}
+
+fn load_app_icons_for_dpi(
+    hinst: HINSTANCE,
+    dpi: u32,
+) -> ((Option<OwnedIcon>, HICON), (Option<OwnedIcon>, HICON)) {
+    let dpi = dpi.max(96);
+    // Load at least the native 48x48 frame for ICON_BIG so the Windows 11 taskbar
+    // (24 DIPs @ 100%-200% DPI) and Alt+Tab downsample crisply instead of upscaling 16x16.
+    let big_cx = unsafe { GetSystemMetricsForDpi(SM_CXICON, dpi) }.max(48);
+    let big_cy = unsafe { GetSystemMetricsForDpi(SM_CYICON, dpi) }.max(48);
+    let sm_cx = unsafe { GetSystemMetricsForDpi(SM_CXSMICON, dpi) }.max(16);
+    let sm_cy = unsafe { GetSystemMetricsForDpi(SM_CYSMICON, dpi) }.max(16);
+    (
+        load_app_icon_sized(hinst, big_cx, big_cy),
+        load_app_icon_sized(hinst, sm_cx, sm_cy),
+    )
 }
 
 fn compute_window_rect(style: WINDOW_STYLE, ex_style: WINDOW_EX_STYLE, dpi: u32) -> (i32, i32, i32, i32) {
@@ -1663,15 +1704,17 @@ pub fn run_app(
         .map_err(|e| format!("GetModuleHandleW failed: {e}"))?
         .into();
 
-    let (_owned_icon, hicon) = load_app_icon(hinst);
+    let initial_dpi = unsafe { GetDpiForSystem() }.max(96);
+    let ((_cls_big_owned, big_hicon), (_cls_sm_owned, sm_hicon)) =
+        load_app_icons_for_dpi(hinst, initial_dpi);
     let class_w = to_wide_null(WINDOW_CLASS);
     let wc = WNDCLASSEXW {
         cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(main_wndproc),
         hInstance: hinst,
-        hIcon: hicon,
-        hIconSm: hicon,
+        hIcon: big_hicon,
+        hIconSm: sm_hicon,
         hCursor: unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() },
         lpszClassName: PCWSTR(class_w.as_ptr()),
         ..Default::default()
@@ -1681,7 +1724,6 @@ pub fn run_app(
         return Err("RegisterClassExW failed".to_string());
     }
 
-    let initial_dpi = unsafe { GetDpiForSystem() }.max(96);
     let style = WINDOW_STYLE(
         WS_OVERLAPPED.0 | WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0 | WS_CLIPCHILDREN.0,
     );
@@ -1765,8 +1807,30 @@ pub fn run_app(
     );
     let tray = TrayIcon::new(hwnd, !cfg.global.hide_tray, &initial_tip);
 
+    let (win_big_owned, win_sm_owned) = if dpi != initial_dpi {
+        let ((b_own, b_h), (s_own, s_h)) = load_app_icons_for_dpi(hinst, dpi);
+        unsafe {
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_BIG as usize)),
+                Some(LPARAM(b_h.0 as isize)),
+            );
+            let _ = SendMessageW(
+                hwnd,
+                WM_SETICON,
+                Some(WPARAM(ICON_SMALL as usize)),
+                Some(LPARAM(s_h.0 as isize)),
+            );
+        }
+        (b_own, s_own)
+    } else {
+        (None, None)
+    };
+
     let ctx = Box::new(RefCell::new(AppContext {
         hwnd,
+        hinst,
         config_path: cfg_path,
         exe_path,
         config: cfg,
@@ -1799,6 +1863,8 @@ pub fn run_app(
         edit_bg_brush: None,
         ui_font: None,
         mono_font: None,
+        big_icon: win_big_owned,
+        small_icon: win_sm_owned,
         tracking_mouse: false,
         show_window_msg,
     }));
